@@ -338,6 +338,21 @@ public struct Outline: Equatable, Sendable {
         return node.id
     }
 
+    /// Adds a copy of a node with a new id. Its children are not copied.
+    mutating func insert(copying node: OutlineNode, parent: UUID?, at index: Int?) -> UUID {
+        let copy = OutlineNode(
+            text: node.text,
+            note: node.note,
+            kind: node.kind,
+            isCollapsed: node.isCollapsed,
+            completedAt: node.completedAt,
+            dueDate: node.dueDate,
+            createdAt: node.createdAt
+        )
+        place(addSlot(for: copy), under: parent, at: index)
+        return copy.id
+    }
+
     public mutating func setText(_ text: String, for id: UUID) {
         guard let slot = slotOf[id], records[slot].text != text else { return }
         records[slot].text = text
@@ -478,6 +493,13 @@ public struct Outline: Equatable, Sendable {
         setText(target.text + node.text, for: targetID)
         delete(id)
         return (targetID, target.text.utf16.count)
+    }
+
+    /// Puts another outline in place of this one, as one change.
+    public mutating func replace(with other: Outline) {
+        let next = revision + 1
+        self = other
+        revision = next
     }
 
     /// Removes a node and everything under it.

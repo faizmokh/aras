@@ -41,10 +41,14 @@ public enum OutlinePaste {
         return items
     }
 
-    private static func content(of line: Substring) -> Item {
+    static func content(of line: Substring) -> Item {
         var text = line
         while text.last?.isWhitespace == true {
             text.removeLast()
+        }
+        if ["-", "*", "+", "•", "- [ ]", "- [x]", "- [X]"].contains(text) {
+            // An empty item. The space after its marker was just trimmed.
+            text += " "
         }
 
         if let marker = ["- ", "* ", "+ ", "• "].first(where: text.hasPrefix) {
