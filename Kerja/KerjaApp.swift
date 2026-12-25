@@ -2,9 +2,72 @@ import SwiftUI
 
 @main
 struct KerjaApp: App {
+    @State private var store = OutlineStore()
+
     var body: some Scene {
         Window("Kerja", id: "main") {
-            ContentView()
+            ContentView(store: store)
+        }
+        .commands {
+            OutlineCommands(store: store)
+        }
+    }
+}
+
+/// The Outline menu. Each item acts on the row that has the caret. The Today
+/// list is flat, so the items that change structure are off while it shows.
+private struct OutlineCommands: Commands {
+    let store: OutlineStore
+
+    var body: some Commands {
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Button("Find…") { store.togglePalette() }
+                .keyboardShortcut("f", modifiers: .command)
+            Button("Command Palette…") { store.togglePalette() }
+                .keyboardShortcut("k", modifiers: .command)
+        }
+
+        CommandGroup(before: .toolbar) {
+            Button("Today") { store.toggleToday() }
+                .keyboardShortcut("t", modifiers: .command)
+            Divider()
+        }
+
+        CommandMenu("Outline") {
+            Button("Complete") { store.perform(.toggleCompleted) }
+                .keyboardShortcut(.return, modifiers: .command)
+
+            Divider()
+
+            Button("Indent") { store.perform(.indent) }
+                .disabled(store.isShowingToday)
+            Button("Outdent") { store.perform(.outdent) }
+                .disabled(store.isShowingToday)
+            Button("Move Up") { store.perform(.moveUp) }
+                .disabled(store.isShowingToday)
+                .keyboardShortcut(.upArrow, modifiers: [.command, .shift])
+            Button("Move Down") { store.perform(.moveDown) }
+                .disabled(store.isShowingToday)
+                .keyboardShortcut(.downArrow, modifiers: [.command, .shift])
+
+            Divider()
+
+            Button("Collapse") { store.perform(.collapse) }
+                .disabled(store.isShowingToday)
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+            Button("Expand") { store.perform(.expand) }
+                .disabled(store.isShowingToday)
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+            Button("Zoom In") { store.perform(.zoomIn) }
+                .keyboardShortcut("]", modifiers: .command)
+            Button("Zoom Out") { store.perform(.zoomOut) }
+                .keyboardShortcut("[", modifiers: .command)
+
+            Divider()
+
+            Button("Delete Row") { store.perform(.deleteRow) }
+                .keyboardShortcut(.delete, modifiers: [.command, .shift])
         }
     }
 }

@@ -4,13 +4,21 @@ import OutlineCore
 /// Fonts, metrics and live Markdown styling for a row's text.
 @MainActor
 enum RowStyle {
-    static let font = NSFont.systemFont(ofSize: 15)
+    static let font = NSFont.systemFont(ofSize: 14)
+    /// Rows that group others are set a weight heavier, so depth reads at a glance.
+    static let headingFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
+    static let metaFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     static let lineHeight = ceil(font.ascender - font.descender + font.leading)
-    static let verticalPadding: CGFloat = 4
+    /// A one-line row is this tall, which sets the rhythm of the whole outline.
+    static let rowHeight: CGFloat = 26
+    static let topPadding = floor((rowHeight - lineHeight) / 2)
+    static let bottomPadding = rowHeight - lineHeight - topPadding
+    /// The outline stays this wide and centres itself in a wider window.
+    static let columnWidth: CGFloat = 640
 
-    static func baseAttributes(isCompleted: Bool) -> [NSAttributedString.Key: Any] {
+    static func baseAttributes(isCompleted: Bool, isHeading: Bool = false) -> [NSAttributedString.Key: Any] {
         [
-            .font: font,
+            .font: isHeading ? headingFont : font,
             .foregroundColor: isCompleted ? NSColor.secondaryLabelColor : NSColor.labelColor,
             .strikethroughStyle: isCompleted ? NSUnderlineStyle.single.rawValue : 0,
         ]
@@ -18,10 +26,16 @@ enum RowStyle {
 
     /// Restyles the whole row. Rows are short, so this runs on every edit.
     /// The Markdown markers stay in the text and are dimmed.
-    static func apply(to storage: NSTextStorage, isCompleted: Bool) {
+    /// `highlights` are the ranges a search matched.
+    static func apply(
+        to storage: NSTextStorage,
+        isCompleted: Bool,
+        isHeading: Bool = false,
+        highlights: [NSRange] = []
+    ) {
         let whole = NSRange(location: 0, length: storage.length)
         storage.beginEditing()
-        storage.setAttributes(baseAttributes(isCompleted: isCompleted), range: whole)
+        storage.setAttributes(baseAttributes(isCompleted: isCompleted, isHeading: isHeading), range: whole)
 
         for span in InlineMarkdown.spans(in: storage.string) {
             storage.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: span.range)
@@ -41,10 +55,17 @@ enum RowStyle {
                 storage.addAttribute(.font, value: codeFont, range: span.content)
             case .strikethrough:
                 storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: span.content)
+            case .tag:
+                // The "#" is part of the tag, so it is tinted too. Clicking one filters by it.
+                storage.addAttribute(.foregroundColor, value: NSColor.controlAccentColor, range: span.range)
+                storage.addAttribute(.cursor, value: NSCursor.pointingHand, range: span.range)
             case .link:
                 storage.addAttribute(.foregroundColor, value: NSColor.linkColor, range: span.content)
                 storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: span.content)
             }
+        }
+        for range in highlights where NSMaxRange(range) <= storage.length {
+            storage.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.4), range: range)
         }
         storage.endEditing()
     }

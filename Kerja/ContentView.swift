@@ -2,18 +2,197 @@ import OutlineCore
 import SwiftUI
 
 struct ContentView: View {
-    @State private var store = OutlineStore()
+    let store: OutlineStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ZoomHeader(store: store)
-            OutlineEditor(store: store, rootID: store.zoomRootID)
+            StorageWarnings(store: store)
+            if store.isSearching {
+                FilterPill(store: store)
+            }
+            if store.isShowingToday {
+                TodayHeader(store: store)
+            } else {
+                ZoomHeader(store: store)
+            }
+            OutlineEditor(
+                store: store,
+                rootID: store.zoomRootID,
+                query: store.searchQuery,
+                showsToday: store.isShowingToday
+            )
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: Binding(get: { store.isShowingToday }, set: { _ in store.toggleToday() })) {
+                    Label("Today", systemImage: "calendar")
+                }
+                .help("Tasks due today or overdue (⌘T)")
+            }
         }
         .frame(minWidth: 480, minHeight: 360)
         .background(Color(nsColor: .textBackgroundColor))
+        .overlay {
+            if store.isPaletteOpen {
+                ZStack(alignment: .top) {
+                    // Dims the outline a little and closes the palette on a click outside it.
+                    Color.black.opacity(0.06)
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.closePalette() }
+                    CommandPalette(store: store)
+                        .padding(.top, 44)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 24)
+                }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             store.saveNow()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
+            store.dayChanged()
+        }
+    }
+}
+
+/// Warnings about reading or saving the outline file, shown above the outline.
+private struct StorageWarnings: View {
+    let store: OutlineStore
+
+    var body: some View {
+        if let problem = store.loadProblem {
+            if let backup = problem.backupURL {
+                banner("Kerja could not read your outline, so it started a new one. The old file was kept as \(backup.lastPathComponent).") {
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
+                    Button("Dismiss") { store.dismissLoadProblem() }
+                }
+            } else {
+                banner("Kerja could not read your outline. Changes will not be saved, so the existing file is not replaced.") {
+                    Button("Show in Finder") { NSWorkspace.shared.open(store.storageFolderURL) }
+                }
+            }
+        }
+        if let error = store.saveError {
+            banner("Kerja could not save your outline. \(error)") {
+                Button("Try Again") { store.saveNow() }
+            }
+        }
+    }
+
+    private func banner(_ message: String, @ViewBuilder actions: () -> some View) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+            Text(message)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            actions()
+                .controlSize(.small)
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.yellow.opacity(0.15))
+    }
+}
+
+/// What the outline is filtered by, with the number of matches. Clicking it
+/// opens the palette to change the filter, and the cross clears it.
+private struct FilterPill: View {
+    let store: OutlineStore
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                store.togglePalette()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .foregroundStyle(.secondary)
+                    Text(store.searchQuery)
+                        .lineLimit(1)
+                    Text(matchSummary)
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Change the filter (⌘F)")
+
+            Button {
+                store.endSearch()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Clear the filter (esc)")
+            .accessibilityLabel("Clear filter")
+        }
+        .font(.system(size: 12))
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(.quaternary.opacity(0.5), in: Capsule())
+        // Lines up with the bullets of the rows below.
+        .padding(.horizontal, 31)
+        .padding(.top, 10)
+        .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var matchSummary: String {
+        let count = store.matchCount(root: store.zoomRootID, matching: OutlineSearch(store.searchQuery))
+        switch count {
+        case 0: return "No matches"
+        case 1: return "1 match"
+        default: return "\(count) matches"
+        }
+    }
+}
+
+/// The title of the Today list, with a way back to the outline.
+private struct TodayHeader: View {
+    let store: OutlineStore
+
+    var body: some View {
+        // Read so the date below is drawn again when the day changes.
+        let _ = store.dayChanges
+        VStack(alignment: .leading, spacing: 2) {
+            Button {
+                store.toggleToday()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left").font(.system(size: 8, weight: .semibold))
+                    Text(outlineTitle).lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Today")
+                    .font(.system(size: 26, weight: .semibold))
+                    .tracking(-0.4)
+                Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        // Lines up with the bullets of the rows below.
+        .padding(.horizontal, 35)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+        .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// Where the back button leads: the bullet the outline is zoomed into.
+    private var outlineTitle: String {
+        guard let root = store.zoomRootID, let node = store.outline[root] else { return "Home" }
+        return node.text.isEmpty ? "Untitled" : node.text
     }
 }
 
@@ -23,23 +202,28 @@ private struct ZoomHeader: View {
 
     var body: some View {
         if let rootID = store.zoomRootID, let root = store.outline[rootID] {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     crumb("Home", target: nil)
                     ForEach(store.outline.ancestors(of: rootID)) { ancestor in
-                        Image(systemName: "chevron.right").font(.caption2)
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
                         crumb(title(of: ancestor), target: ancestor.id)
                     }
                 }
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
 
                 Text(title(of: root))
-                    .font(.title2.bold())
+                    .font(.system(size: 26, weight: .semibold))
+                    .tracking(-0.4)
                     .lineLimit(2)
             }
-            .padding(.horizontal, 28)
-            .padding(.top, 16)
+            // Lines up with the bullets of the top-level rows below.
+            .padding(.horizontal, 35)
+            .padding(.top, 12)
             .padding(.bottom, 8)
+            .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
     }
 

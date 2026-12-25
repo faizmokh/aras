@@ -2,7 +2,30 @@ import Foundation
 import Observation
 import OutlineCore
 
-/// Owns the outline for the window and saves it to disk.
+/// Where the caret is: which row, and the UTF-16 offset inside it.
+struct EditorFocus: Equatable {
+    var id: UUID
+    var caret: Int
+}
+
+/// The outline file could not be read at launch.
+struct LoadProblem: Equatable {
+    /// Where the unreadable file was moved. Nil if it could not be moved, in
+    /// which case it is left in place and nothing is saved.
+    var backupURL: URL?
+}
+
+/// How a change is recorded for undo.
+enum UndoGrouping {
+    /// One undo step, recorded only if the outline changed.
+    case structural
+    /// Typing in one row. A run of edits to the same row is one undo step.
+    case typing(UUID)
+    /// Not undoable.
+    case none
+}
+
+/// Owns the outline for the window, its undo history, and saves it to disk.
 ///
 /// The JSON file is a placeholder until SwiftData and CloudKit sync replace it.
 @MainActor
@@ -11,6 +34,64 @@ final class OutlineStore {
     private(set) var outline: Outline
     var zoomRootID: UUID?
 
+    /// Whether the outline is filtered, and by what.
+    private(set) var isSearching = false
+    private(set) var searchQuery = ""
+
+    /// Whether the command palette is showing, and what is typed in it.
+    private(set) var isPaletteOpen = false
+    var paletteQuery = ""
+    /// Where the caret was when the palette opened.
+    @ObservationIgnored private var focusBeforePalette: EditorFocus?
+
+    /// Whether the window shows the Today list in place of the outline.
+    private(set) var isShowingToday = false
+    /// Goes up when the calendar day changes, so views that show dates redraw.
+    private(set) var dayChanges = 0
+    /// Called when the calendar day changes. Set by the editor.
+    @ObservationIgnored var onDayChanged: (() -> Void)?
+
+    /// Set when the outline file was there at launch but could not be read.
+    private(set) var loadProblem: LoadProblem?
+    /// Why the last save failed. Cleared by the next save that works.
+    private(set) var saveError: String?
+    /// True when the unreadable file is still in place, so saving would
+    /// replace it.
+    @ObservationIgnored private var isSavingBlocked = false
+
+    /// Goes up each time the outline changes, undo and redo included. Caches
+    /// of things worked out from the outline are good for one version.
+    @ObservationIgnored private(set) var version = 0
+    @ObservationIgnored private var tagCache: [UUID?: [(name: String, count: Int)]] = [:]
+    /// The last match count worked out, and what it was worked out for.
+    @ObservationIgnored private var knownMatchCount: (version: Int, root: UUID?, search: OutlineSearch, count: Int)?
+    @ObservationIgnored private let writer: OutlineFileWriter
+    /// The newest version whose save has reported back.
+    @ObservationIgnored private var reportedSaveVersion = 0
+
+    /// The one undo history for the outline. Text views do not keep their own.
+    @ObservationIgnored let undoManager = UndoManager()
+    /// Asked for the caret position when a change is recorded.
+    @ObservationIgnored var focusProvider: (() -> EditorFocus?)?
+    /// Called after undo or redo replaced the outline, with the caret to restore.
+    @ObservationIgnored var onRestore: ((EditorFocus?) -> Void)?
+
+    /// Runs a command on the row that has the caret. Set by the editor.
+    @ObservationIgnored var commandHandler: ((RowCommand) -> Void)?
+
+    /// Puts the caret back in the outline, where it was if that is known.
+    /// Set by the editor.
+    @ObservationIgnored var restoreFocus: ((EditorFocus?) -> Void)?
+    /// Called before a filter is set, so the editor puts the caret in the
+    /// first match once the rows are filtered.
+    @ObservationIgnored var onFilterApplied: ((String) -> Void)?
+    /// Called before the window moves to a row, with the row and the bullet
+    /// the window will be zoomed into.
+    @ObservationIgnored var onJump: ((UUID, UUID?) -> Void)?
+    /// Called as the filter is cleared, before the query is emptied.
+    @ObservationIgnored var onSearchEnded: (() -> Void)?
+
+    @ObservationIgnored private var typingRunID: UUID?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private let fileURL: URL
 
@@ -19,42 +100,343 @@ final class OutlineStore {
             .appending(path: "Kerja", directoryHint: .isDirectory)
             .appending(path: "outline.json")
         fileURL = url
-        if let data = try? Data(contentsOf: url),
-           let nodes = try? JSONDecoder().decode([OutlineNode].self, from: data) {
-            outline = Outline(nodes: nodes)
-        } else {
+        writer = OutlineFileWriter(url: url)
+
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            // First launch.
             outline = .sample
+            return
+        }
+        do {
+            outline = Outline(nodes: try OutlineFile.nodes(from: Data(contentsOf: url)))
+            // What is on disk is this outline, so quitting unchanged writes nothing.
+            writer.noteWritten(version: 0)
+        } catch {
+            NSLog("Kerja could not read the outline: \(error)")
+            outline = .sample
+            // The file may still hold the user's outline. Move it out of the
+            // way so the next save cannot replace it.
+            let backup = url.deletingLastPathComponent()
+                .appending(path: "outline-unreadable-\(Self.timestamp()).json")
+            do {
+                try FileManager.default.moveItem(at: url, to: backup)
+                loadProblem = LoadProblem(backupURL: backup)
+            } catch {
+                NSLog("Kerja could not set the unreadable outline aside: \(error)")
+                isSavingBlocked = true
+                loadProblem = LoadProblem(backupURL: nil)
+            }
         }
     }
 
-    /// Every change to the outline goes through here so it gets saved.
+    private static func timestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter.string(from: .now)
+    }
+
+    func dismissLoadProblem() {
+        // While saving is blocked the warning is the only sign of it.
+        guard !isSavingBlocked else { return }
+        loadProblem = nil
+    }
+
+    /// The folder that holds the outline file and any file set aside.
+    var storageFolderURL: URL {
+        fileURL.deletingLastPathComponent()
+    }
+
+    /// Every change to the outline goes through here so it is saved and undoable.
     @discardableResult
-    func update<T>(_ change: (inout Outline) -> T) -> T {
-        let result = change(&outline)
-        scheduleSave()
+    func update<T>(undo grouping: UndoGrouping = .structural, _ change: (inout Outline) -> T) -> T {
+        let result: T
+        let revision = outline.revision
+        var tagsMayHaveChanged = true
+        switch grouping {
+        case .none:
+            result = change(&outline)
+
+        case .typing(let id):
+            if typingRunID != id {
+                registerUndo(restoring: Snapshot(outline: outline, focus: focusProvider?()))
+                typingRunID = id
+            }
+            let hadTag = outline[id]?.text.contains("#") ?? true
+            result = change(&outline)
+            tagsMayHaveChanged = hadTag || outline[id]?.text.contains("#") ?? true
+
+        case .structural:
+            typingRunID = nil
+            let before = Snapshot(outline: outline, focus: focusProvider?())
+            result = change(&outline)
+            if outline.revision != revision {
+                registerUndo(restoring: before)
+            }
+        }
+        if outline.revision != revision {
+            version += 1
+            if tagsMayHaveChanged {
+                tagCache = [:]
+            }
+            scheduleSave()
+        }
         return result
     }
 
+    /// How many rows under `root` match a search. The editor runs the same
+    /// search to list the rows and passes its count on, so asking here is
+    /// usually free.
+    func matchCount(root: UUID?, matching search: OutlineSearch) -> Int {
+        // Read the outline even when the answer is known, so the view that
+        // shows the count is redrawn when the outline changes.
+        let outline = outline
+        if let known = knownMatchCount, known.version == version, known.root == root, known.search == search {
+            return known.count
+        }
+        let count = outline.matchCount(root: root, matching: search)
+        knownMatchCount = (version, root, search, count)
+        return count
+    }
+
+    func noteMatchCount(_ count: Int, root: UUID?, matching search: OutlineSearch) {
+        knownMatchCount = (version, root, search, count)
+    }
+
+    /// Every tag used under `root` with the number of rows that carry it,
+    /// most used first. Worked out once for each change to the outline's tags.
+    func tagCounts(root: UUID?) -> [(name: String, count: Int)] {
+        // Read the outline even when the answer is known, so a view that
+        // shows the tags is redrawn when the outline changes.
+        let outline = outline
+        if let known = tagCache[root] { return known }
+        let counts = outline.tagCounts(root: root)
+        tagCache[root] = counts
+        return counts
+    }
+
+    /// Sends a menu command to the row that has the caret.
+    func perform(_ command: RowCommand) {
+        // The palette has the keyboard, so there is no row to act on. The
+        // menu takes Command-Return before the palette sees it, and there it
+        // means "filter by what is typed".
+        guard !isPaletteOpen else {
+            if command == .toggleCompleted {
+                applyFilter(paletteQuery)
+            }
+            return
+        }
+        commandHandler?(command)
+    }
+
+    /// Switches between the outline and the list of tasks due today or overdue.
+    func toggleToday() {
+        closePalette(restoringFocus: false)
+        if isShowingToday {
+            isShowingToday = false
+        } else {
+            // Today lists the whole outline, so a search does not carry over.
+            endSearch()
+            isShowingToday = true
+        }
+    }
+
+    /// At midnight, or on waking after it, due dates read differently and
+    /// other tasks are due.
+    func dayChanged() {
+        dayChanges += 1
+        onDayChanged?()
+    }
+
+    /// Leaves Today for the outline, zoomed into `root`.
+    func showOutline(zoomedTo root: UUID?) {
+        zoomRootID = root
+        isShowingToday = false
+    }
+
+    /// Opens the command palette, or closes it if it is open. It starts with
+    /// the filter in it, if there is one, ready to be changed.
+    func togglePalette() {
+        if isPaletteOpen {
+            closePalette()
+            return
+        }
+        focusBeforePalette = focusProvider?()
+        paletteQuery = searchQuery
+        isPaletteOpen = true
+    }
+
+    /// Closes the palette. The caret goes back where it was unless the caller
+    /// is about to put it somewhere else.
+    func closePalette(restoringFocus: Bool = true) {
+        guard isPaletteOpen else { return }
+        isPaletteOpen = false
+        let focus = focusBeforePalette
+        focusBeforePalette = nil
+        if restoringFocus {
+            restoreFocus?(focus)
+        }
+    }
+
+    /// Filters the outline by `query` and puts the caret in the first match.
+    /// An empty query clears the filter.
+    func applyFilter(_ query: String) {
+        let query = query.trimmingCharacters(in: .whitespaces)
+        guard !OutlineSearch(query).isEmpty else {
+            closePalette(restoringFocus: !isSearching)
+            endSearch()
+            return
+        }
+        closePalette(restoringFocus: false)
+        onFilterApplied?(query)
+        isShowingToday = false
+        searchQuery = query
+        isSearching = true
+    }
+
+    /// Shows a row and puts the caret in it. The window stays where it is if
+    /// the row is in view there, and otherwise zooms into the row's parent.
+    func jump(to id: UUID) {
+        guard let node = outline[id] else { return }
+        closePalette(restoringFocus: false)
+        var root = node.parentID
+        if !isShowingToday {
+            let chain = outline.ancestors(of: id)
+            var inside: ArraySlice<OutlineNode>? = chain[...]
+            if let zoomRootID {
+                inside = chain.firstIndex { $0.id == zoomRootID }.map { chain[($0 + 1)...] }
+            }
+            if let inside, inside.allSatisfy({ !$0.isCollapsed }) {
+                root = zoomRootID
+            }
+        }
+        onJump?(id, root)
+        searchQuery = ""
+        isSearching = false
+        isShowingToday = false
+        zoomRootID = root
+    }
+
+    /// Filters the outline by a tag. Asking for the tag that is already the
+    /// whole search closes the search instead.
+    func toggleTagSearch(_ name: String) {
+        let current = searchQuery.trimmingCharacters(in: .whitespaces)
+        if isSearching, current.hasPrefix("#"), OutlineTags.key(String(current.dropFirst())) == OutlineTags.key(name) {
+            endSearch()
+        } else {
+            isShowingToday = false
+            searchQuery = "#" + name
+            isSearching = true
+        }
+    }
+
+    /// Clears the filter, shows the whole outline and returns to the editor.
+    func endSearch() {
+        guard isSearching else { return }
+        onSearchEnded?()
+        searchQuery = ""
+        isSearching = false
+    }
+
+    /// Ends the current run of typing, so the next edit starts a new undo step.
+    func breakTypingRun() {
+        typingRunID = nil
+    }
+
+    private struct Snapshot {
+        var outline: Outline
+        var focus: EditorFocus?
+    }
+
+    private func registerUndo(restoring snapshot: Snapshot) {
+        undoManager.registerUndo(withTarget: self) { store in
+            MainActor.assumeIsolated {
+                // Registering during undo records the redo step, and the reverse.
+                store.registerUndo(restoring: Snapshot(outline: store.outline, focus: store.focusProvider?()))
+                store.outline = snapshot.outline
+                store.typingRunID = nil
+                store.version += 1
+                store.tagCache = [:]
+                if let root = store.zoomRootID, store.outline[root] == nil {
+                    store.zoomRootID = nil
+                }
+                store.scheduleSave()
+                store.onRestore?(snapshot.focus)
+            }
+        }
+    }
+
+    /// Saves before returning. For quitting, and for trying again after a
+    /// failure. Edits are saved by `scheduleSave`, off the main thread.
     func saveNow() {
         saveTask?.cancel()
-        do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try JSONEncoder().encode(outline.allNodes).write(to: fileURL, options: .atomic)
-        } catch {
-            NSLog("Kerja could not save the outline: \(error)")
-        }
+        guard !isSavingBlocked else { return }
+        let outline = outline
+        let version = version
+        finishSave(of: version, Result { try writer.write(outline, version: version) })
     }
 
     private func scheduleSave() {
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-            self?.saveNow()
+            guard !Task.isCancelled, let self, !self.isSavingBlocked else { return }
+            // The outline is a value, so the copy handed over is the outline
+            // as it is now, whatever is typed while it is written.
+            let outline = self.outline
+            let version = self.version
+            let writer = self.writer
+            let result = await Task.detached(priority: .utility) {
+                Result { try writer.write(outline, version: version) }
+            }.value
+            self.finishSave(of: version, result)
         }
+    }
+
+    private func finishSave(of version: Int, _ result: Result<Void, any Error>) {
+        // A slow save of an older outline says nothing about the newest one.
+        guard version >= reportedSaveVersion else { return }
+        reportedSaveVersion = version
+        switch result {
+        case .success:
+            if saveError != nil {
+                saveError = nil
+            }
+        case .failure(let error):
+            NSLog("Kerja could not save the outline: \(error)")
+            saveError = error.localizedDescription
+        }
+    }
+}
+
+/// Writes the outline file. Saves can come from the main thread and from the
+/// background, so they take turns, and an older outline never replaces a
+/// newer one on disk.
+private final class OutlineFileWriter: @unchecked Sendable {
+    private let url: URL
+    private let lock = NSLock()
+    private var writtenVersion: Int?
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    func noteWritten(version: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        writtenVersion = max(writtenVersion ?? version, version)
+    }
+
+    func write(_ outline: Outline, version: Int) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let writtenVersion, writtenVersion >= version { return }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try OutlineFile.data(for: outline).write(to: url, options: .atomic)
+        writtenVersion = version
     }
 }
 
@@ -65,10 +447,13 @@ extension Outline {
         let welcome = outline.insert(text: "Welcome to **Kerja**")
         outline.insert(text: "Press *Return* for a new bullet", parent: welcome)
         outline.insert(text: "Press `Tab` and `Shift-Tab` to indent and outdent", parent: welcome)
-        outline.insert(text: "Click a bullet to zoom into it", parent: welcome)
+        outline.insert(text: "Click a bullet, or press `Command-]`, to zoom into it", parent: welcome)
+        outline.insert(text: "The **Outline** menu lists every shortcut", parent: welcome)
+        outline.insert(text: "Tag rows like #work or #home, then click a tag to filter by it", parent: welcome)
         let tasks = outline.insert(text: "Tasks")
         outline.insert(text: "Type `[]` and a space to start a task", kind: .task, parent: tasks)
         outline.insert(text: "Press Command-Return to complete one", kind: .task, parent: tasks)
+        outline.insert(text: "Type `@fri`, `@tomorrow` or `@+3d` and a space to set a due date", kind: .task, parent: tasks)
         return outline
     }
 }
