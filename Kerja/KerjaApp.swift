@@ -1,3 +1,4 @@
+import OutlineCore
 import SwiftUI
 
 @main
@@ -20,6 +21,19 @@ private struct OutlineCommands: Commands {
     let store: OutlineStore
 
     var body: some Commands {
+        CommandGroup(after: .saveItem) {
+            Button("Import…") { store.chooseImport() }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+            Menu("Export") {
+                Button("Markdown…") { store.chooseExport(as: .markdown) }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                Button("OPML…") { store.chooseExport(as: .opml) }
+            }
+            Divider()
+            Button("Restore from Backup…") { store.chooseBackup() }
+                .disabled(store.isSavingBlocked)
+        }
+
         CommandGroup(after: .pasteboard) {
             Divider()
             Button("Find…") { store.togglePalette() }

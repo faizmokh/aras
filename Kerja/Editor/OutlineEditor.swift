@@ -37,15 +37,15 @@ struct OutlineEditor: NSViewRepresentable {
 final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableViewDelegate, RowCellDelegate {
     let scrollView = NSScrollView()
 
-    private let tableView = OutlineTableView()
-    private let store: OutlineStore
-    private var rows: [Outline.Row] = []
-    private var rootID: UUID?
+    let tableView = OutlineTableView()
+    let store: OutlineStore
+    private(set) var rows: [Outline.Row] = []
+    private(set) var rootID: UUID?
     private var hasLoaded = false
     /// The row to put the caret in after the next change of zoom.
     private var focusAfterZoom: UUID?
     private var query = ""
-    private var search = OutlineSearch()
+    private(set) var search = OutlineSearch()
     /// Rows that stay in a filtered list although they do not match: the ones
     /// the caret has been in, so a row never vanishes while it is being edited.
     private var keptWhileSearching: Set<UUID> = []
@@ -56,7 +56,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// Set when a filter is on its way: once the rows are filtered, the caret
     /// goes in the first match.
     private var focusMatchAfterFilter = false
-    private var showsToday = false
+    private(set) var showsToday = false
     /// Every row Today has listed since it opened. They stay listed once
     /// completed or rescheduled, so a row never vanishes while it is edited.
     private var keptInToday: Set<UUID> = []
@@ -66,6 +66,16 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// Task counts under the rows drawn so far, for one version of the outline.
     private var progressCache: [UUID: (completed: Int, total: Int)] = [:]
     private var progressVersion = -1
+    /// Whole rows picked out in place of a caret. While there are any, the
+    /// table has the keyboard.
+    var selection: RowSelection?
+    /// Every row that shows as selected.
+    var highlighted: Set<UUID> = []
+    /// The rows being dragged.
+    var dragged: [UUID] = []
+    /// The row a Shift-click selects from: where the caret or the selection
+    /// was before the click moved it.
+    var shiftClickAnchor: UUID?
     /// Cells of rows that went when the list got shorter, ready to be used again.
     private var spareCells: [RowCellView] = []
 
@@ -86,6 +96,10 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         tableView.dataSource = self
         tableView.delegate = self
         tableView.outlineUndoManager = store.undoManager
+        tableView.handler = self
+        tableView.focusRingType = .none
+        tableView.draggingDestinationFeedbackStyle = .none
+        tableView.registerForDraggedTypes([.outlineRowDrag])
 
         store.focusProvider = { [weak self] in self?.currentFocus() }
         store.onRestore = { [weak self] focus in self?.didRestore(focus: focus) }
@@ -126,6 +140,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             self.query = query
             search = OutlineSearch(query)
             keptWhileSearching = []
+            setSelection(nil)
             if !rootChanged {
                 // The search field has the keyboard, so leave the caret alone
                 // unless the search just closed.
@@ -150,6 +165,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
         guard rootChanged else { return }
         hasLoaded = true
+        setSelection(nil)
         focusAfterSearch = false
         if let old = rootID, old != root {
             removePlaceholder(under: old)
@@ -197,6 +213,10 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// The palette closed without sending the caret anywhere, so it goes back
     /// where it was, or failing that to the row it was last in.
     private func restoreFocus(_ focus: EditorFocus?) {
+        if selection != nil {
+            tableView.window?.makeFirstResponder(tableView)
+            return
+        }
         if let focus, rowIndex(of: focus.id) != nil {
             self.focus(focus.id, caret: focus.caret)
         } else if let target = rows.first(where: { $0.id == lastFocusedID }) ?? rows.first {
@@ -254,13 +274,18 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         guard hasLoaded else { return }
         let focus = currentFocus()
         reload(everyRow: true)
+        if selection != nil { return }
         if let focus {
             self.focus(focus.id, caret: focus.caret)
         }
     }
 
-    /// Runs a menu command on the row that has the caret.
-    private func performOnFocusedRow(_ command: RowCommand) {
+    /// Runs a menu command on the selected rows, or on the row that has the caret.
+    func performOnFocusedRow(_ command: RowCommand) {
+        if selection != nil {
+            performOnSelection(command)
+            return
+        }
         guard let textView = tableView.window?.firstResponder as? RowTextView,
               let cell = textView.superview as? RowCellView else { return }
         _ = rowCell(cell, perform: command)
@@ -333,6 +358,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     @discardableResult
     private func configure(_ cell: RowCellView, node: OutlineNode, depth: Int) -> Bool {
         let meta = meta(for: node)
+        cell.isRowSelected = highlighted.contains(node.id)
         if showsToday {
             // A flat list: no arrow to collapse, and the path stands in for the indent.
             let path = store.outline.breadcrumb(of: node.id)
@@ -405,7 +431,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// Shows the outline as it is now. The table is told only which rows
     /// came and went, so it keeps the rows and heights it already has.
     /// `everyRow` is for a new root or a new search, where the list is another one.
-    private func reload(focus id: UUID? = nil, caret: Int = 0, everyRow: Bool = false) {
+    func reload(focus id: UUID? = nil, caret: Int = 0, everyRow: Bool = false) {
         let old = rows
         sectionTitles = [:]
         if showsToday {
@@ -429,6 +455,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             // The search bar shows the count, so it need not search again.
             store.noteMatchCount(found.matchCount, root: rootID, matching: search)
         }
+        updateHighlight()
         emptyLabel.isHidden = !(showsToday && rows.isEmpty)
         placeEmptyLabel()
         if everyRow {
@@ -497,7 +524,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// The index of the row for a node. An edit leaves the caret near where
     /// it was, so the rows around the last one found are tried before the
     /// whole list is searched.
-    private func rowIndex(of id: UUID) -> Int? {
+    func rowIndex(of id: UUID) -> Int? {
         for offset in 0...64 {
             let after = rowHint + offset
             if rows.indices.contains(after), rows[after].id == id {
@@ -526,7 +553,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         return rowIndex(of: id)
     }
 
-    private func focus(_ id: UUID, caret: Int) {
+    func focus(_ id: UUID, caret: Int) {
         guard let row = rowIndex(of: id) else { return }
         tableView.scrollRowToVisible(row)
         guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? RowCellView else {
@@ -541,6 +568,9 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     // MARK: Undo
 
     private func currentFocus() -> EditorFocus? {
+        if let selection {
+            return EditorFocus(id: selection.head, caret: 0)
+        }
         guard let textView = tableView.window?.firstResponder as? RowTextView,
               let id = (textView.superview as? RowCellView)?.nodeID else { return nil }
         return EditorFocus(id: id, caret: textView.selectedRange().location)
@@ -732,6 +762,12 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             guard store.isSearching else { return false }
             store.endSearch()
 
+        case .selectRow:
+            select(RowSelection(id))
+
+        case .selectAllRows:
+            selectAllRows()
+
         case .collapse, .expand:
             guard let node = store.outline[id], store.outline.hasChildren(id),
                   node.isCollapsed != (command == .collapse) else { return true }
@@ -779,9 +815,22 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
     func rowCellDidFocus(_ cell: RowCellView) {
         store.breakTypingRun()
+        if let event = NSApp.currentEvent, event.type == .leftMouseDown, event.modifierFlags.contains(.shift) {
+            shiftClickAnchor = selection?.anchor ?? lastFocusedID
+        } else {
+            shiftClickAnchor = nil
+        }
+        setSelection(nil)
         lastFocusedID = cell.nodeID
         if !search.isEmpty, let id = cell.nodeID {
             keptWhileSearching.insert(id)
+        }
+    }
+
+    /// Rows that were just added stay listed although they may not match.
+    func keepWhileSearching(_ ids: [UUID]) {
+        if !search.isEmpty {
+            keptWhileSearching.formUnion(ids)
         }
     }
 
@@ -814,19 +863,5 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         } else {
             store.zoomRootID = id
         }
-    }
-}
-
-/// Lets a click put the caret straight into a row's text view. A plain table
-/// view holds back first responder from text in rows that are not selected.
-private final class OutlineTableView: NSTableView {
-    weak var outlineUndoManager: UndoManager?
-
-    override var undoManager: UndoManager? {
-        outlineUndoManager ?? super.undoManager
-    }
-
-    override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
-        true
     }
 }

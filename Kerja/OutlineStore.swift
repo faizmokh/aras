@@ -55,9 +55,16 @@ final class OutlineStore {
     private(set) var loadProblem: LoadProblem?
     /// Why the last save failed. Cleared by the next save that works.
     private(set) var saveError: String?
+    /// Why the last backup failed. The outline itself may still be saved.
+    private(set) var backupError: String?
+    /// Whether the window to restore a backup is showing.
+    var isChoosingBackup = false
+    @ObservationIgnored private var ignoresBackupErrors = false
+    /// The dated copies of the outline file.
+    @ObservationIgnored let backups: OutlineBackups
     /// True when the unreadable file is still in place, so saving would
     /// replace it.
-    @ObservationIgnored private var isSavingBlocked = false
+    private(set) var isSavingBlocked = false
 
     /// Goes up each time the outline changes, undo and redo included. Caches
     /// of things worked out from the outline are good for one version.
@@ -100,7 +107,10 @@ final class OutlineStore {
             .appending(path: "Kerja", directoryHint: .isDirectory)
             .appending(path: "outline.json")
         fileURL = url
-        writer = OutlineFileWriter(url: url)
+        backups = OutlineBackups(
+            folder: url.deletingLastPathComponent().appending(path: "Backups", directoryHint: .isDirectory)
+        )
+        writer = OutlineFileWriter(url: url, backups: backups)
 
         guard FileManager.default.fileExists(atPath: url.path) else {
             // First launch.
@@ -140,6 +150,34 @@ final class OutlineStore {
         // While saving is blocked the warning is the only sign of it.
         guard !isSavingBlocked else { return }
         loadProblem = nil
+    }
+
+    func dismissBackupError() {
+        backupError = nil
+        // It would come back with every save.
+        ignoresBackupErrors = true
+    }
+
+    // MARK: Backups
+
+    /// Opens the window that lists the backups. What is typed so far is saved first.
+    func chooseBackup() {
+        closePalette()
+        saveNow()
+        isChoosingBackup = true
+    }
+
+    /// Puts a backup in place of the outline. It is one undo step, and the
+    /// outline it replaces is backed up first.
+    func restore(_ restored: Outline) {
+        endSearch()
+        saveNow()
+        writer.backUpBeforeNextWrite()
+        update { $0.replace(with: restored) }
+        if let root = zoomRootID, outline[root] == nil {
+            zoomRootID = nil
+        }
+        onRestore?(nil)
     }
 
     /// The folder that holds the outline file and any file set aside.
@@ -393,14 +431,22 @@ final class OutlineStore {
         }
     }
 
-    private func finishSave(of version: Int, _ result: Result<Void, any Error>) {
+    private func finishSave(of version: Int, _ result: Result<(any Error)?, any Error>) {
         // A slow save of an older outline says nothing about the newest one.
         guard version >= reportedSaveVersion else { return }
         reportedSaveVersion = version
         switch result {
-        case .success:
+        case .success(let backupFailure):
             if saveError != nil {
                 saveError = nil
+            }
+            if let backupFailure {
+                NSLog("Kerja could not back up the outline: \(backupFailure)")
+                if !ignoresBackupErrors {
+                    backupError = backupFailure.localizedDescription
+                }
+            } else if backupError != nil {
+                backupError = nil
             }
         case .failure(let error):
             NSLog("Kerja could not save the outline: \(error)")
@@ -411,14 +457,18 @@ final class OutlineStore {
 
 /// Writes the outline file. Saves can come from the main thread and from the
 /// background, so they take turns, and an older outline never replaces a
-/// newer one on disk.
+/// newer one on disk. The file is backed up before the first save after
+/// launch replaces it, and once an hour from then on.
 private final class OutlineFileWriter: @unchecked Sendable {
     private let url: URL
     private let lock = NSLock()
     private var writtenVersion: Int?
+    private let backups: OutlineBackups
+    private var mustBackUp = true
 
-    init(url: URL) {
+    init(url: URL, backups: OutlineBackups) {
         self.url = url
+        self.backups = backups
     }
 
     func noteWritten(version: Int) {
@@ -427,16 +477,32 @@ private final class OutlineFileWriter: @unchecked Sendable {
         writtenVersion = max(writtenVersion ?? version, version)
     }
 
-    func write(_ outline: Outline, version: Int) throws {
+    func backUpBeforeNextWrite() {
         lock.lock()
         defer { lock.unlock() }
-        if let writtenVersion, writtenVersion >= version { return }
+        mustBackUp = true
+    }
+
+    /// Returns why the backup failed, if it did. The outline is saved all the
+    /// same, since losing new work is worse than missing a backup.
+    func write(_ outline: Outline, version: Int) throws -> (any Error)? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let writtenVersion, writtenVersion >= version { return nil }
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        var backupFailure: (any Error)?
+        do {
+            try backups.backUp(url, always: mustBackUp)
+            mustBackUp = false
+        } catch {
+            backupFailure = error
+        }
         try OutlineFile.data(for: outline).write(to: url, options: .atomic)
         writtenVersion = version
+        return backupFailure
     }
 }
 

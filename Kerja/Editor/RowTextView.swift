@@ -17,6 +17,9 @@ enum RowCommand {
     case zoomIn
     case zoomOut
     case deleteRow
+    /// Selects the row as a whole, in place of its text.
+    case selectRow
+    case selectAllRows
     /// Escape. Handled only while there is something to dismiss.
     case cancel
 }
@@ -27,6 +30,13 @@ protocol RowTextViewKeyHandling: AnyObject {
     func rowTextView(_ view: RowTextView, handle command: RowCommand) -> Bool
     /// Pasted or dropped text with more than one line. Returns whether it was handled.
     func rowTextView(_ view: RowTextView, pasteMultiline text: String) -> Bool
+    /// Paste, when there may be whole rows on the pasteboard. Returns whether it was handled.
+    func rowTextView(_ view: RowTextView, pasteRowsFrom pasteboard: NSPasteboard) -> Bool
+    /// A Shift-click. Returns whether it selected rows, so it selects no text.
+    func rowTextViewExtendSelection(_ view: RowTextView) -> Bool
+    /// The mouse went down in the text and is now at `point` in the window.
+    func rowTextView(_ view: RowTextView, dragSelectingTo point: NSPoint)
+    func rowTextViewDidEndDragSelecting(_ view: RowTextView)
     func rowTextViewDidFocus(_ view: RowTextView)
     /// A click on a `#tag`. `name` has no `#`.
     func rowTextView(_ view: RowTextView, didClickTag name: String)
@@ -136,12 +146,24 @@ final class RowTextView: NSTextView {
 
     /// Paste, drop and services all read text through here.
     override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if keyHandler?.rowTextView(self, pasteRowsFrom: pboard) == true {
+            return true
+        }
         if let text = pboard.string(forType: .string),
            text.contains(where: \.isNewline),
            keyHandler?.rowTextView(self, pasteMultiline: text) == true {
             return true
         }
         return super.readSelection(from: pboard, type: type)
+    }
+
+    /// Select All takes the row's text first, then every row.
+    override func selectAll(_ sender: Any?) {
+        let length = (string as NSString).length
+        if selectedRange().length == length, keyHandler?.rowTextView(self, handle: .selectAllRows) == true {
+            return
+        }
+        super.selectAll(sender)
     }
 
     // MARK: Tags
@@ -213,7 +235,32 @@ final class RowTextView: NSTextView {
             keyHandler?.rowTextView(self, didClickTag: name)
             return
         }
+        if modifiers == .shift, keyHandler?.rowTextViewExtendSelection(self) == true {
+            return
+        }
+        let index = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        let selection = selectedRange()
+        guard event.clickCount == 1, modifiers.isEmpty,
+              !(selection.length > 0 && NSLocationInRange(index, selection)) else {
+            // Selected text is dragged as text.
+            super.mouseDown(with: event)
+            return
+        }
+        // The text view follows the mouse itself until it is let go, so look
+        // from the side whether it has left for another row.
+        let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window = self.window else { return }
+                self.keyHandler?.rowTextView(self, dragSelectingTo: window.mouseLocationOutsideOfEventStream)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .eventTracking)
         super.mouseDown(with: event)
+        timer.invalidate()
+        if let last = NSApp.currentEvent, last.type == .leftMouseUp {
+            keyHandler?.rowTextView(self, dragSelectingTo: last.locationInWindow)
+        }
+        keyHandler?.rowTextViewDidEndDragSelecting(self)
     }
 
     private func tag(at point: NSPoint) -> String? {
@@ -277,6 +324,10 @@ final class RowTextView: NSTextView {
             return .outdent
         case #selector(deleteBackward(_:)):
             return selectedRange() == NSRange(location: 0, length: 0) ? .mergeBackward : nil
+        case #selector(moveUpAndModifySelection(_:)):
+            return caretLine().isFirst ? .selectRow : nil
+        case #selector(moveDownAndModifySelection(_:)):
+            return caretLine(atEnd: true).isLast ? .selectRow : nil
         case #selector(cancelOperation(_:)), #selector(complete(_:)):
             return .cancel
         case #selector(moveUp(_:)):
@@ -289,7 +340,8 @@ final class RowTextView: NSTextView {
     }
 
     /// Whether the caret sits on the first or last wrapped line of the row.
-    private func caretLine() -> (isFirst: Bool, isLast: Bool) {
+    /// With text selected, `atEnd` asks about the end of it, not the start.
+    private func caretLine(atEnd: Bool = false) -> (isFirst: Bool, isLast: Bool) {
         guard let layoutManager = textLayoutManager else { return (true, true) }
         let start = layoutManager.documentRange.location
         var lines: [NSRange] = []
@@ -301,7 +353,7 @@ final class RowTextView: NSTextView {
             return true
         }
         guard lines.count > 1 else { return (true, true) }
-        let caret = selectedRange().location
+        let caret = atEnd ? NSMaxRange(selectedRange()) : selectedRange().location
         let index = lines.lastIndex { caret >= $0.location } ?? 0
         return (index == 0, index == lines.count - 1)
     }

@@ -46,6 +46,9 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(isPresented: Bindable(store).isChoosingBackup) {
+            BackupChooser(store: store)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             store.saveNow()
         }
@@ -63,6 +66,7 @@ private struct StorageWarnings: View {
         if let problem = store.loadProblem {
             if let backup = problem.backupURL {
                 banner("Kerja could not read your outline, so it started a new one. The old file was kept as \(backup.lastPathComponent).") {
+                    Button("Restore from Backup…") { store.chooseBackup() }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
                     Button("Dismiss") { store.dismissLoadProblem() }
                 }
@@ -70,6 +74,11 @@ private struct StorageWarnings: View {
                 banner("Kerja could not read your outline. Changes will not be saved, so the existing file is not replaced.") {
                     Button("Show in Finder") { NSWorkspace.shared.open(store.storageFolderURL) }
                 }
+            }
+        }
+        if let error = store.backupError {
+            banner("Your outline is saved, but Kerja could not make a backup of it. \(error)") {
+                Button("Dismiss") { store.dismissBackupError() }
             }
         }
         if let error = store.saveError {

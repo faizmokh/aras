@@ -14,6 +14,15 @@ protocol RowCellDelegate: AnyObject {
     func rowCell(_ cell: RowCellView, didClickTag name: String)
     func rowCellDidClickCrumb(_ cell: RowCellView)
     func rowCellTagNames(_ cell: RowCellView) -> [String]
+    /// Returns whether there were rows to paste.
+    func rowCell(_ cell: RowCellView, pasteRowsFrom pasteboard: NSPasteboard) -> Bool
+    /// A Shift-click in the text. Returns whether it selected rows.
+    func rowCellExtendSelection(_ cell: RowCellView) -> Bool
+    /// The mouse went down in the text and is now at `point` in the window.
+    func rowCell(_ cell: RowCellView, dragSelectingTo point: NSPoint)
+    func rowCellDidEndDragSelecting(_ cell: RowCellView)
+    /// The bullet is being dragged.
+    func rowCell(_ cell: RowCellView, beginDragWith event: NSEvent)
 }
 
 /// One row of the outline: disclosure arrow, bullet or checkbox, and the text.
@@ -26,7 +35,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     private(set) var nodeID: UUID?
 
     private let disclosure = NSButton()
-    private let bullet = NSButton()
+    private let bullet = BulletButton()
     private let meta = NSTextField(labelWithString: "")
     /// Shown above the first row of a group in a flat list, such as "Overdue".
     private let sectionLabel = NSTextField(labelWithString: "")
@@ -42,6 +51,14 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     private var isHeading = false
     private var depth = 0
     private var showsHalo = false
+    /// Whether the row shows as part of a selection of whole rows.
+    var isRowSelected = false {
+        didSet {
+            if isRowSelected != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
     private var search = OutlineSearch()
     private var shown: Shown?
 
@@ -71,6 +88,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             addSubview(button)
         }
         disclosure.contentTintColor = .tertiaryLabelColor
+        bullet.onDrag = { [weak self] event in
+            guard let self else { return }
+            delegate?.rowCell(self, beginDragWith: event)
+        }
 
         rowTextView.delegate = self
         rowTextView.keyHandler = self
@@ -237,12 +258,25 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
 
     /// The space on each side that centres the outline's column in a wide window.
     private var columnInset: CGFloat {
-        max(0, floor((bounds.width - RowStyle.columnWidth) / 2))
+        Self.columnInset(width: bounds.width)
+    }
+
+    static func columnInset(width: CGFloat) -> CGFloat {
+        max(0, floor((width - RowStyle.columnWidth) / 2))
     }
 
     /// The horizontal centre of the bullet of a row at `depth`.
     private func bulletCenter(depth: Int) -> CGFloat {
-        columnInset + Self.edge + CGFloat(depth) * Self.indentWidth + Self.disclosureWidth + Self.bulletWidth / 2
+        Self.bulletCenter(depth: depth, width: bounds.width)
+    }
+
+    static func bulletCenter(depth: Int, width: CGFloat) -> CGFloat {
+        columnInset(width: width) + edge + CGFloat(depth) * indentWidth + disclosureWidth + bulletWidth / 2
+    }
+
+    /// The depth whose bullets are nearest to `x`. Below zero left of them all.
+    static func depth(atX x: CGFloat, width: CGFloat) -> Int {
+        Int(((x - bulletCenter(depth: 0, width: width)) / indentWidth).rounded())
     }
 
     private func updateInsets() {
@@ -267,6 +301,15 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+
+        if isRowSelected {
+            // Rows touch, so the bands join into one block.
+            NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
+            let inset = columnInset
+            NSRect(
+                x: inset + 8, y: 0, width: bounds.width - 2 * inset - 16, height: bounds.height - extraTop
+            ).fill()
+        }
 
         // One hairline per ancestor, under that ancestor's bullet. Rows touch,
         // so the lines join into continuous indent guides.
@@ -341,6 +384,22 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
 
     func rowTextView(_ view: RowTextView, pasteMultiline text: String) -> Bool {
         delegate?.rowCell(self, pasteMultiline: text) ?? false
+    }
+
+    func rowTextView(_ view: RowTextView, pasteRowsFrom pasteboard: NSPasteboard) -> Bool {
+        delegate?.rowCell(self, pasteRowsFrom: pasteboard) ?? false
+    }
+
+    func rowTextViewExtendSelection(_ view: RowTextView) -> Bool {
+        delegate?.rowCellExtendSelection(self) ?? false
+    }
+
+    func rowTextView(_ view: RowTextView, dragSelectingTo point: NSPoint) {
+        delegate?.rowCell(self, dragSelectingTo: point)
+    }
+
+    func rowTextViewDidEndDragSelecting(_ view: RowTextView) {
+        delegate?.rowCellDidEndDragSelecting(self)
     }
 
     func rowTextViewDidFocus(_ view: RowTextView) {
