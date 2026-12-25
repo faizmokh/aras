@@ -9,6 +9,8 @@ public enum InlineMarkdown {
         case code
         case strikethrough
         case link
+        /// `#tag`. The content is the name without the `#`.
+        case tag
     }
 
     public struct Span: Equatable, Sendable {
@@ -27,6 +29,9 @@ public enum InlineMarkdown {
             (.italic, #"(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)"#),
             (.strikethrough, #"~~(?=\S)(.+?)(?<=\S)~~"#),
             (.link, #"\[([^\]\n]+)\]\([^)\s]+\)"#),
+            // A tag needs a letter, so "#1" stays a number. It runs last, after
+            // the code and link ranges are known.
+            (.tag, #"(?<![\w#&/])#((?=[\w\-/]*\p{L})\w[\w\-/]*)"#),
         ]
         return sources.compactMap { style, source in
             (try? NSRegularExpression(pattern: source)).map { (style, $0) }
@@ -34,18 +39,35 @@ public enum InlineMarkdown {
     }()
 
     public static func spans(in text: String) -> [Span] {
+        spans(in: text, lookingFor: nil)
+    }
+
+    /// The tags alone. Only code and links can hide a tag, so the other
+    /// styles are not looked for.
+    static func tagSpans(in text: String) -> [Span] {
+        spans(in: text, lookingFor: [.code, .link, .tag]).filter { $0.style == .tag }
+    }
+
+    private static func spans(in text: String, lookingFor wanted: Set<Style>?) -> [Span] {
         let whole = NSRange(location: 0, length: text.utf16.count)
         var spans: [Span] = []
         var codeRanges: [NSRange] = []
+        var linkRanges: [NSRange] = []
 
-        for (style, regex) in patterns {
+        for (style, regex) in patterns where wanted?.contains(style) != false {
             for match in regex.matches(in: text, range: whole) {
                 // Markdown inside inline code is literal.
                 if style != .code, codeRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
                     continue
                 }
+                // A "#" inside a link is part of its address or title.
+                if style == .tag, linkRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                    continue
+                }
                 if style == .code {
                     codeRanges.append(match.range)
+                } else if style == .link {
+                    linkRanges.append(match.range)
                 }
                 spans.append(Span(style: style, range: match.range, content: match.range(at: 1)))
             }
