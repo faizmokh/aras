@@ -42,6 +42,23 @@ public enum InlineMarkdown {
         spans(in: text, lookingFor: nil)
     }
 
+    /// The text without its Markdown markers, on one line. Tags keep their `#`.
+    public static func plainText(_ text: String) -> String {
+        var markers = IndexSet()
+        for span in spans(in: text) where span.style != .tag {
+            guard let whole = Range(span.range), let content = Range(span.content) else { continue }
+            var around = IndexSet(integersIn: whole)
+            around.subtract(IndexSet(integersIn: content))
+            markers.formUnion(around)
+        }
+        let plain = NSMutableString(string: text)
+        // From the end, so the places still to go do not move.
+        for marker in markers.rangeView.reversed() {
+            plain.deleteCharacters(in: NSRange(marker))
+        }
+        return (plain as String).split(whereSeparator: \.isNewline).joined(separator: " ")
+    }
+
     /// The tags alone. Only code and links can hide a tag, so the other
     /// styles are not looked for.
     static func tagSpans(in text: String) -> [Span] {

@@ -25,7 +25,7 @@ public struct Outline: Equatable, Sendable {
     private var records = ChunkedArray<OutlineNode>()
     /// The slots of each node's children, in order.
     private var below: ContiguousArray<ContiguousArray<Int>> = []
-    /// Each node's text as a search reads it, kept up to date with the text.
+    /// Each node's text and note as a search reads them, kept up to date with both.
     private var searchable = ChunkedArray<SearchableText>()
     /// The slots of the top level, in order.
     private var top: ContiguousArray<Int> = []
@@ -58,7 +58,7 @@ public struct Outline: Equatable, Sendable {
             if let slot = slotOf[node.id] {
                 // The same id twice: the later node wins.
                 records[slot] = node
-                searchable[slot] = SearchableText(node.text)
+                searchable[slot] = SearchableText(node.text, note: node.note)
             } else {
                 addSlot(for: node)
             }
@@ -271,13 +271,20 @@ public struct Outline: Equatable, Sendable {
     }
 
     /// The first rows under `root` that match a search, in outline order and
-    /// no more than `limit` of them. Stops as soon as it has enough.
-    public func firstMatches(root: UUID? = nil, matching search: OutlineSearch, limit: Int) -> [UUID] {
+    /// no more than `limit` of them. Stops as soon as it has enough. Rows in
+    /// `excluding` are passed over with everything under them.
+    public func firstMatches(
+        root: UUID? = nil,
+        matching search: OutlineSearch,
+        limit: Int,
+        excluding: Set<UUID> = []
+    ) -> [UUID] {
         guard limit > 0, !search.isEmpty else { return [] }
         var found: [UUID] = []
         func walk(_ children: ContiguousArray<Int>) {
             for slot in children {
                 if found.count >= limit { return }
+                if !excluding.isEmpty, excluding.contains(ids[slot]) { continue }
                 if search.matches(searchable[slot]) {
                     found.append(ids[slot])
                 }
@@ -288,6 +295,11 @@ public struct Outline: Equatable, Sendable {
         }
         walk(slots(under: root))
         return found
+    }
+
+    /// Whether a row matches a search, by its text, its note or the two together.
+    public func matches(_ id: UUID, _ search: OutlineSearch) -> Bool {
+        slotOf[id].map { search.matches(searchable[$0]) } ?? false
     }
 
     /// How many rows under `root` match a search.
@@ -356,7 +368,14 @@ public struct Outline: Equatable, Sendable {
     public mutating func setText(_ text: String, for id: UUID) {
         guard let slot = slotOf[id], records[slot].text != text else { return }
         records[slot].text = text
-        searchable[slot] = SearchableText(text)
+        searchable[slot] = SearchableText(text, note: records[slot].note)
+        touch(slot)
+    }
+
+    public mutating func setNote(_ note: String, for id: UUID) {
+        guard let slot = slotOf[id], records[slot].note != note else { return }
+        records[slot].note = note
+        searchable[slot] = SearchableText(records[slot].text, note: note)
         touch(slot)
     }
 
@@ -483,7 +502,8 @@ public struct Outline: Equatable, Sendable {
     }
 
     /// Joins a childless node onto the row above it, as Backspace at the start
-    /// of a row does. Returns the row that received the text and the caret offset.
+    /// of a row does. Its note goes below the note of that row. Returns the row
+    /// that received the text and the caret offset.
     public mutating func mergeWithPrevious(_ id: UUID, root: UUID? = nil) -> (id: UUID, utf16Offset: Int)? {
         guard let node = self[id], !hasChildren(id) else { return nil }
         let rows = visibleRows(root: root)
@@ -491,6 +511,9 @@ public struct Outline: Equatable, Sendable {
         let targetID = rows[index - 1].id
         guard let target = self[targetID] else { return nil }
         setText(target.text + node.text, for: targetID)
+        if node.hasNote {
+            setNote(target.hasNote ? target.note + "\n" + node.note : node.note, for: targetID)
+        }
         delete(id)
         return (targetID, target.text.utf16.count)
     }
@@ -521,7 +544,7 @@ public struct Outline: Equatable, Sendable {
     /// Gives a node a slot. It is in no list of children until it is placed.
     @discardableResult
     private mutating func addSlot(for node: OutlineNode) -> Int {
-        let text = SearchableText(node.text)
+        let text = SearchableText(node.text, note: node.note)
         if let slot = freeSlots.popLast() {
             ids[slot] = node.id
             records[slot] = node
@@ -548,7 +571,7 @@ public struct Outline: Equatable, Sendable {
         // Let go of the text now, not when the slot is next used.
         records[slot].text = ""
         records[slot].note = ""
-        searchable[slot] = SearchableText("")
+        searchable[slot] = SearchableText("", note: "")
         freeSlots.append(slot)
     }
 

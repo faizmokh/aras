@@ -1,6 +1,6 @@
 import Foundation
 
-/// The file formats Kerja shares outlines in with other apps.
+/// The file formats Aras shares outlines in with other apps.
 public enum OutlineExchange {
     public enum Format: Sendable {
         case markdown
@@ -268,18 +268,13 @@ enum OPML {
             builder.add(
                 OutlineNode(
                     text: text.split(whereSeparator: \.isNewline).joined(separator: " "),
+                    note: attributes["_note"] ?? "",
                     kind: isTask ? .task : .bullet,
                     completedAt: isDone ? Date() : nil,
                     dueDate: attributes["_due"].flatMap(ISODay.date)
                 ),
                 depth: depth
             )
-            // Kerja does not show notes yet, so they come in as rows where
-            // they can be seen.
-            for line in (attributes["_note"] ?? "").split(whereSeparator: \.isNewline)
-            where !line.allSatisfy(\.isWhitespace) {
-                builder.add(OutlineNode(text: String(line)), depth: depth + 1)
-            }
         }
     }
 }

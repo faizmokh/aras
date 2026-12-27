@@ -1,6 +1,6 @@
 import Foundation
 
-/// A search over bullet text. Every word of the query must appear, in any
+/// A search over bullets, their notes included. Every word of the query must appear, in any
 /// order, ignoring case and accents. A word that starts with `#` must be a
 /// whole tag, so `#work` finds `#work` and `#work/client` but not `#workout`.
 public struct OutlineSearch: Equatable, Sendable {
@@ -30,6 +30,29 @@ public struct OutlineSearch: Equatable, Sendable {
     public func matches(_ text: String) -> Bool {
         guard !isEmpty else { return false }
         return matches(SearchableText(tags.isEmpty ? nil : text, folded: Self.fold(text)))
+    }
+
+    /// A note on one line, for showing under its row. If the search finds
+    /// something in the note, the line starts shortly before it.
+    public func preview(of note: String) -> String {
+        // No row is wide enough for more, and a note can be very long.
+        let limit = 400
+        let lines = { (text: Substring) in
+            text.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+        }
+        guard let first = ranges(in: note).first, let match = Range(first, in: note) else {
+            return lines(note.drop(while: \.isWhitespace).prefix(limit))
+        }
+        var start = note.index(match.lowerBound, offsetBy: -24, limitedBy: note.startIndex) ?? note.startIndex
+        if start > note.startIndex {
+            // Begin with a whole word, unless the match is in the middle of a long one.
+            start = note[start..<match.lowerBound].firstIndex(where: \.isWhitespace) ?? match.lowerBound
+        }
+        let isCut = note[..<start].contains { !$0.isWhitespace }
+        return (isCut ? "…" : "") + lines(note[start...].prefix(limit))
     }
 
     /// The same test on text prepared ahead of time, which is what makes a
@@ -95,13 +118,15 @@ public struct OutlineSearch: Equatable, Sendable {
     private static let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
 }
 
-/// What a search reads of a row: its text folded once, and its tags.
+/// What a search reads of a row: its text and note folded once, and their tags.
 struct SearchableText: Sendable {
     let folded: String
     let tags: [OutlineTags.IndexedTag]
 
-    init(_ text: String) {
-        self.init(text, folded: OutlineSearch.fold(text))
+    init(_ text: String, note: String) {
+        // No word of a search has a line break in it, so none is found across the two.
+        let whole = note.isEmpty ? text : text + "\n" + note
+        self.init(whole, folded: OutlineSearch.fold(whole))
     }
 
     /// `text` is where the tags are read from. Pass `nil` to leave them out.

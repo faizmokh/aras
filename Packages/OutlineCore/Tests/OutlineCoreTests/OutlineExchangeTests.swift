@@ -74,9 +74,9 @@ import Testing
             <outline text="Plan" _note="first&#10;second"><outline text="done" _complete="true"/>
             <outline text="omni" _status="unchecked"/></outline><outline title="feed"/></body></opml>
             """
-        #expect(shape(try OutlineExchange.nodes(from: Data(text.utf8), isOPML: true)) == [
-            "0:Plan", "1:first", "1:second", "1x:done", "1[ ]:omni", "0:feed",
-        ])
+        let nodes = try OutlineExchange.nodes(from: Data(text.utf8), isOPML: true)
+        #expect(shape(nodes) == ["0:Plan", "1x:done", "1[ ]:omni", "0:feed"])
+        #expect(nodes[0].note == "first\nsecond")
     }
 
     @Test func refusesWhatItCannotRead() {

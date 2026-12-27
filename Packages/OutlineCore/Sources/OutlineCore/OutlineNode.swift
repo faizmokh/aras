@@ -13,6 +13,7 @@ public struct OutlineNode: Identifiable, Hashable, Codable, Sendable {
     public var sortKey: String
     /// Markdown source of the bullet's text.
     public var text: String
+    /// Details that do not belong in the text. Markdown too, but on any number of lines.
     public var note: String
     public var kind: Kind
     public var isCollapsed: Bool
@@ -22,6 +23,8 @@ public struct OutlineNode: Identifiable, Hashable, Codable, Sendable {
     public var modifiedAt: Date
 
     public var isCompleted: Bool { completedAt != nil }
+    /// Whether there is anything to read in the note. Blank lines are nothing.
+    public var hasNote: Bool { !note.isEmpty && note.contains { !$0.isWhitespace } }
 
     public init(
         id: UUID = UUID(),

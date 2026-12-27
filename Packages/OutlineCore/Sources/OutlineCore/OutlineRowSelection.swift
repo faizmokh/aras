@@ -242,6 +242,13 @@ extension Outline {
                 line += " @" + ISODay.string(from: due)
             }
             lines.append(line)
+            if node.hasNote {
+                // Lined up with the text, so Markdown reads the note as part of the item.
+                let indent = String(repeating: "  ", count: depth + 1)
+                lines += node.note.split(whereSeparator: \.isNewline)
+                    .filter { !$0.allSatisfy(\.isWhitespace) }
+                    .map { indent + $0 }
+            }
             for child in children(of: node.id) {
                 add(child, depth: depth + 1)
             }

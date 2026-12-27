@@ -184,6 +184,10 @@ private func texts(_ outline: Outline, root: UUID? = nil) -> [String] {
 }
 
 @Suite struct InlineMarkdownTests {
+    @Test func plainTextDropsMarkersOnly() {
+        #expect(InlineMarkdown.plainText("a **b _c_** `*d*` [e](http://x.y) #tag 🎉 2 * 3") == "a b c *d* e #tag 🎉 2 * 3")
+    }
+
     @Test func findsStyles() {
         let spans = InlineMarkdown.spans(in: "**b** *i* `c` ~~s~~ [t](https://example.com)")
         #expect(spans.map(\.style) == [.bold, .italic, .code, .strikethrough, .link])
