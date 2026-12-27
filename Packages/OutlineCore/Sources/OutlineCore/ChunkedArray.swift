@@ -29,6 +29,19 @@ struct ChunkedArray<Element> {
         count += 1
     }
 
+    /// The indices that may differ from another array, leaving out the pieces
+    /// that the two still share.
+    func indicesNotShared(with other: ChunkedArray) -> [Range<Int>] {
+        chunks.indices.compactMap { chunk in
+            if chunk < other.chunks.count,
+               chunks[chunk].count == other.chunks[chunk].count,
+               chunks[chunk].withUnsafeBufferPointer(\.baseAddress)
+                == other.chunks[chunk].withUnsafeBufferPointer(\.baseAddress) { return nil }
+            let start = chunk << Self.shift
+            return start..<start + chunks[chunk].count
+        }
+    }
+
     mutating func reserveCapacity(_ capacity: Int) {
         chunks.reserveCapacity((capacity + Self.mask) >> Self.shift)
     }

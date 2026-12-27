@@ -34,7 +34,8 @@ enum UndoGrouping {
 
 /// Owns the outline for the window, its undo history, and saves it to disk.
 ///
-/// The JSON file is a placeholder until SwiftData and CloudKit sync replace it.
+/// The JSON file on this Mac is the outline. Sync brings other devices' changes
+/// into it, and nothing here waits for the network.
 @MainActor
 @Observable
 final class OutlineStore {
@@ -86,6 +87,13 @@ final class OutlineStore {
     @ObservationIgnored private var tagCache: [UUID?: [(name: String, count: Int)]] = [:]
     /// The last match count worked out, and what it was worked out for.
     @ObservationIgnored private var knownMatchCount: (version: Int, root: UUID?, search: OutlineSearch, count: Int)?
+    /// What the server is known to have, or `nil` while sync has never run.
+    /// It is always saved together with the outline.
+    @ObservationIgnored private(set) var syncState: OutlineSyncState?
+    /// Goes up each time `syncState` changes, so a save can leave it out.
+    @ObservationIgnored private var syncVersion = 0
+    /// What came from other devices since the oldest undo step.
+    @ObservationIgnored private var remoteHistory = RemoteHistory()
     @ObservationIgnored private let writer: OutlineFileWriter
     /// The newest version whose save has reported back.
     @ObservationIgnored private var reportedSaveVersion = 0
@@ -122,6 +130,9 @@ final class OutlineStore {
     /// Puts the caret in the first row. Set by the editor.
     @ObservationIgnored var leavePageNote: (() -> Void)?
 
+    /// The row the editor puts the caret in when it opens, instead of the first.
+    @ObservationIgnored private(set) var firstFocus: UUID?
+
     @ObservationIgnored private var typingRunID: UUID?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private let fileURL: URL
@@ -135,24 +146,33 @@ final class OutlineStore {
         backups = OutlineBackups(
             folder: url.deletingLastPathComponent().appending(path: "Backups", directoryHint: .isDirectory)
         )
-        writer = OutlineFileWriter(url: url, backups: backups)
+        var storage = OutlineStorage(outlineURL: url)
 
         guard FileManager.default.fileExists(atPath: url.path) else {
+            writer = OutlineFileWriter(storage: storage, backups: backups)
             // First launch.
             let first = Outline.firstLaunch()
             outline = first.outline
             Self.rememberGuide(first.guide)
+            firstFocus = first.empty
             return
         }
         do {
-            outline = Outline(nodes: try OutlineFile.nodes(from: Data(contentsOf: url)))
+            let saved = try storage.load()
+            outline = saved.outline
+            syncState = saved.sync
+            writer = OutlineFileWriter(storage: storage, backups: backups)
             // What is on disk is this outline, so quitting unchanged writes nothing.
             writer.noteWritten(version: 0)
         } catch {
             NSLog("Aras could not read the outline: \(error)")
+            // Without its outline the sync state is worse than none: it would
+            // read as if everything had been deleted. `storage` drops it.
+            writer = OutlineFileWriter(storage: storage, backups: backups)
             let first = Outline.firstLaunch()
             outline = first.outline
             Self.rememberGuide(first.guide)
+            firstFocus = first.empty
             // The file may still hold the user's outline. Move it out of the
             // way so the next save cannot replace it.
             let backup = url.deletingLastPathComponent()
@@ -202,7 +222,11 @@ final class OutlineStore {
         endSearch()
         saveNow()
         writer.backUpBeforeNextWrite()
-        update { $0.replace(with: restored) }
+        update { outline in
+            let old = outline
+            outline.replace(with: restored)
+            outline.markChanges(since: old)
+        }
         if let root = zoomRootID, outline[root] == nil {
             zoomRootID = nil
         }
@@ -226,7 +250,7 @@ final class OutlineStore {
 
         case .typing(let id):
             if typingRunID != id {
-                registerUndo(restoring: Snapshot(outline: outline, focus: focusProvider?()))
+                registerUndo(restoring: snapshot())
                 typingRunID = id
             }
             let hadTag = mayHaveTag(id)
@@ -235,7 +259,7 @@ final class OutlineStore {
 
         case .structural:
             typingRunID = nil
-            let before = Snapshot(outline: outline, focus: focusProvider?())
+            let before = snapshot()
             result = change(&outline)
             if outline.revision != revision {
                 registerUndo(restoring: before)
@@ -473,14 +497,24 @@ final class OutlineStore {
     private struct Snapshot {
         var outline: Outline
         var focus: EditorFocus?
+        /// How much of `remoteHistory` is in the outline already.
+        var remoteMark: Int
+    }
+
+    private func snapshot() -> Snapshot {
+        Snapshot(outline: outline, focus: focusProvider?(), remoteMark: remoteHistory.mark)
     }
 
     private func registerUndo(restoring snapshot: Snapshot) {
         undoManager.registerUndo(withTarget: self) { store in
             MainActor.assumeIsolated {
                 // Registering during undo records the redo step, and the reverse.
-                store.registerUndo(restoring: Snapshot(outline: store.outline, focus: store.focusProvider?()))
-                store.outline = snapshot.outline
+                store.registerUndo(restoring: store.snapshot())
+                // The copy is older than what other devices have sent since.
+                let current = store.outline
+                var restored = store.remoteHistory.updated(snapshot.outline, from: snapshot.remoteMark, current: current)
+                restored.markChanges(since: current)
+                store.outline = restored
                 store.typingRunID = nil
                 store.version += 1
                 store.tagCache = [:]
@@ -494,6 +528,56 @@ final class OutlineStore {
         }
     }
 
+    // MARK: Sync
+
+    /// What the server has yet to hear about. Works on copies, off the main
+    /// thread, since it looks at every node.
+    func pendingChanges() async -> [SyncRecord] {
+        let outline = outline
+        let state = syncState ?? OutlineSyncState()
+        return await Task.detached(priority: .utility) { state.pendingChanges(in: outline) }.value
+    }
+
+    /// Notes that the server has taken these records as they are.
+    func didUpload(_ records: [SyncRecord]) {
+        guard !records.isEmpty else { return }
+        var state = syncState ?? OutlineSyncState()
+        syncState = nil
+        state.didSave(records)
+        syncState = state
+        syncVersion += 1
+        version += 1
+        scheduleSave()
+    }
+
+    /// Brings changes from other devices into the outline. It is not an undo
+    /// step, and undoing an earlier edit keeps what came in here.
+    func receive(_ records: [SyncRecord]) {
+        guard !records.isEmpty else { return }
+        let focus = focusProvider?()
+        var state = syncState ?? OutlineSyncState()
+        // Only one copy may be left, or changing it would first copy it all.
+        syncState = nil
+        let result = state.merge(records, into: &outline)
+        syncState = state
+        syncVersion += 1
+        version += 1
+        scheduleSave()
+        guard !result.isEmpty else { return }
+
+        if undoManager.canUndo || undoManager.canRedo {
+            remoteHistory.record(result)
+        } else {
+            remoteHistory.removeAll()
+        }
+        tagCache = [:]
+        moveNotice = nil
+        if let root = zoomRootID, outline[root] == nil {
+            zoomRootID = nil
+        }
+        onRestore?(focus)
+    }
+
     /// Saves before returning. For quitting, and for trying again after a
     /// failure. Edits are saved by `scheduleSave`, off the main thread.
     func saveNow() {
@@ -501,7 +585,7 @@ final class OutlineStore {
         guard !isSavingBlocked else { return }
         let outline = outline
         let version = version
-        finishSave(of: version, Result { try writer.write(outline, version: version) })
+        finishSave(of: version, Result { try writer.write(outline, sync: syncState, syncVersion: syncVersion, version: version) })
     }
 
     private func scheduleSave() {
@@ -512,10 +596,12 @@ final class OutlineStore {
             // The outline is a value, so the copy handed over is the outline
             // as it is now, whatever is typed while it is written.
             let outline = self.outline
+            let sync = self.syncState
+            let syncVersion = self.syncVersion
             let version = self.version
             let writer = self.writer
             let result = await Task.detached(priority: .utility) {
-                Result { try writer.write(outline, version: version) }
+                Result { try writer.write(outline, sync: sync, syncVersion: syncVersion, version: version) }
             }.value
             self.finishSave(of: version, result)
         }
@@ -550,14 +636,16 @@ final class OutlineStore {
 /// newer one on disk. The file is backed up before the first save after
 /// launch replaces it, and once an hour from then on.
 private final class OutlineFileWriter: @unchecked Sendable {
-    private let url: URL
+    private var storage: OutlineStorage
     private let lock = NSLock()
     private var writtenVersion: Int?
+    /// The sync state on disk. At launch it is the one that was read.
+    private var writtenSyncVersion = 0
     private let backups: OutlineBackups
     private var mustBackUp = true
 
-    init(url: URL, backups: OutlineBackups) {
-        self.url = url
+    init(storage: OutlineStorage, backups: OutlineBackups) {
+        self.storage = storage
         self.backups = backups
     }
 
@@ -575,10 +663,16 @@ private final class OutlineFileWriter: @unchecked Sendable {
 
     /// Returns why the backup failed, if it did. The outline is saved all the
     /// same, since losing new work is worse than missing a backup.
-    func write(_ outline: Outline, version: Int) throws -> (any Error)? {
+    func write(
+        _ outline: Outline,
+        sync: OutlineSyncState?,
+        syncVersion: Int,
+        version: Int
+    ) throws -> (any Error)? {
         lock.lock()
         defer { lock.unlock() }
         if let writtenVersion, writtenVersion >= version { return nil }
+        let url = storage.outlineURL
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -590,7 +684,8 @@ private final class OutlineFileWriter: @unchecked Sendable {
         } catch {
             backupFailure = error
         }
-        try OutlineFile.data(for: outline).write(to: url, options: .atomic)
+        try storage.save(outline, sync: syncVersion == writtenSyncVersion ? nil : sync)
+        writtenSyncVersion = syncVersion
         writtenVersion = version
         return backupFailure
     }

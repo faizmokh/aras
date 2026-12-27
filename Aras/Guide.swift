@@ -4,54 +4,45 @@ import OutlineCore
 /// The guide to what Aras does. It is made of ordinary rows, so trying a
 /// feature on the guide is how to learn it.
 extension Outline {
-    /// What a new user sees on first launch: an empty row, which gets the
-    /// caret, and the guide under it.
-    static func firstLaunch() -> (outline: Outline, guide: UUID) {
+    /// What a new user sees on first launch: the guide, and an empty row under
+    /// it, which gets the caret.
+    static func firstLaunch() -> (outline: Outline, guide: UUID, empty: UUID) {
         var outline = Outline()
-        outline.insert(text: "")
         let guide = outline.insertGuide()
-        return (outline, guide)
+        let empty = outline.insert(text: "")
+        return (outline, guide, empty)
     }
 
-    /// Adds the guide at the end of the top level and returns its row.
+    /// Adds the guide at the end of the top level and returns its row. It is
+    /// kept short enough to fit in the window with every row open.
     mutating func insertGuide() -> UUID {
         let guide = insert(text: "Aras guide")
-        setNote("These are ordinary rows. Edit them, complete them or delete the lot.", for: guide)
+        insert(text: "This is a quick tour. Try things out right here, and delete it when you’re done.", parent: guide)
 
-        let write = insert(text: "Write", parent: guide)
-        insert(text: "Press Return for a new row", parent: write)
-        insert(text: "Press Tab to put it under the row above, Shift-Tab to bring it back", parent: write)
-        let note = insert(text: "Press Shift-Return to add a note under a row", parent: write)
-        setNote("Like this one. It shrinks to one line when you leave it.", for: note)
-        insert(text: "Type **bold**, *italic* and `code` and it is styled as you go", parent: write)
-        insert(text: "Paste a list and each line becomes a row", parent: write)
-
-        // The dates are set as code, so editing the row does not give it one.
-        let tasks = insert(text: "Tasks and dates", parent: guide)
-        insert(text: "Type `[]` and a space to make a row a task", kind: .task, parent: tasks)
-        insert(text: "Press ⌘Return to complete it", kind: .task, parent: tasks)
-        insert(text: "Type `@fri`, `@tomorrow` or `@+3d` and a space to give it a date", kind: .task, parent: tasks)
-        insert(text: "Press ⌘T for everything due today or overdue", kind: .task, parent: tasks)
-
-        let find = insert(text: "Find and focus", parent: guide)
-        insert(text: "Press ⌘K to find any row, tag or command", parent: find)
-        insert(text: "Click a bullet to zoom into it, press ⌘[ to come back", parent: find)
-        insert(text: "Press ⌥⌘← to collapse a row, ⌥⌘→ to expand it", parent: find)
-        insert(text: "Tag rows like #work, then click the tag to filter by it", parent: find)
-
-        let move = insert(text: "Rearrange", parent: guide)
-        insert(text: "Drag a bullet, or press ⇧⌘↑ and ⇧⌘↓", parent: move)
-        insert(text: "Press ⇧⌘M to send a row anywhere in the outline", parent: move)
-        insert(text: "Press Shift with ↑ or ↓ to select several rows", parent: move)
-
-        let files = insert(text: "Your files", parent: guide)
-        insert(text: "Import Markdown, OPML or plain text with ⇧⌘I", parent: files)
-        insert(text: "Export Markdown with ⇧⌘E, or OPML from the File menu", parent: files)
-        insert(text: "Aras keeps dated backups. Restore one from the File menu", parent: files)
-
-        // The basics are open. The rest is there to be opened.
-        for group in [find, move, files] {
-            toggleCollapsed(group)
+        // A feature and how to use it, with anything more to know in a row under it.
+        let features: [(text: String, more: String?)] = [
+            ("**Rows:** Just start typing. Hit Return whenever you want another row.", nil),
+            ("**Nesting:** Tab tucks a row under the one above it. ⇧Tab brings it back out.", nil),
+            ("**Notes:** Press ⇧Return to write more detail underneath a row.", nil),
+            ("**Styling:** **Bold**, *italic* and `code` work the way they do in Markdown.", nil),
+            ("**Pasting:** Paste a list from anywhere, and each line gets its own row.", nil),
+            ("**Tasks:** Start a row with [] and a space.", "When it’s done, press ⌘Return."),
+            ("**Due dates:** Type @fri or @tomorrow in a task, then a space.", "For a few days from now, try @+3d."),
+            ("**Today:** ⌘T shows what’s due today, and anything you’ve missed.", nil),
+            ("**Search:** Lost something? Press ⌘K and type any part of it.", nil),
+            ("**Tags:** Add one like #work, then click it to see every row that has it.", nil),
+            ("**Zoom:** Click a bullet to focus on just that part.", "⌘[ takes you back."),
+            ("**Folding:** Click the arrow next to a row to hide what’s under it.", nil),
+            ("**Moving:** Drag a row by its bullet.", "If it’s going far, press ⇧⌘M and pick a place."),
+            ("**Selecting:** Hold Shift and press ↑ or ↓ to pick a few rows.", "Then move, finish or delete them together."),
+            ("**Import and export:** ⇧⌘I brings an outline in. ⇧⌘E takes yours out.", nil),
+            ("**Backups:** Aras makes them as you work. Restore one from the File menu.", nil),
+        ]
+        for feature in features {
+            let row = insert(text: feature.text, parent: guide)
+            if let more = feature.more {
+                insert(text: more, parent: row)
+            }
         }
         return guide
     }

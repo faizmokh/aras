@@ -8,11 +8,15 @@ import Foundation
 /// follow is handed to `JSONDecoder`, which decides whether it is readable.
 public enum OutlineFile {
     public static func data(for outline: Outline) -> Data {
+        data(count: outline.count, forEachNode: outline.forEachNode)
+    }
+
+    static func data(count: Int, forEachNode: ((OutlineNode) -> Void) -> Void) -> Data {
         var out = ContiguousArray<UInt8>()
-        out.reserveCapacity(outline.count * 280)
+        out.reserveCapacity(count * 280)
         out.append(UInt8(ascii: "["))
         var isFirst = true
-        outline.forEachNode { node in
+        forEachNode { node in
             if !isFirst { out.append(UInt8(ascii: ",")) }
             isFirst = false
             write(node, to: &out)

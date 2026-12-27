@@ -36,7 +36,7 @@ struct PageNote: NSViewRepresentable {
 @MainActor
 final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHandling {
     let scrollView = NSScrollView()
-    let textView = RowTextView.makeNote(font: RowStyle.font)
+    let textView = RowTextView.makeNote(font: RowStyle.font, lineHeight: RowStyle.pageNoteLineHeight)
     private let store: OutlineStore
     private let placeholder = NSTextField(labelWithString: "Add a note")
     private var id: UUID?
@@ -58,7 +58,7 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
         placeholder.setAccessibilityElement(false)
         placeholder.sizeToFit()
         // A label's text starts 2 points in from its edge.
-        placeholder.setFrameOrigin(NSPoint(x: -2, y: 0))
+        placeholder.setFrameOrigin(NSPoint(x: -2, y: floor((RowStyle.pageNoteLineHeight - placeholder.frame.height) / 2)))
         textView.addSubview(placeholder)
 
         scrollView.documentView = textView
@@ -115,8 +115,16 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
 
     private func restyle() {
         guard let storage = textView.textStorage else { return }
-        RowStyle.applyNote(to: storage, font: RowStyle.font)
-        textView.typingAttributes = [.font: RowStyle.font, .foregroundColor: NSColor.labelColor]
+        RowStyle.applyNote(
+            to: storage,
+            font: RowStyle.font,
+            lineHeight: RowStyle.pageNoteLineHeight,
+            color: RowStyle.secondaryText,
+            showsMarkers: textView.showsMarkers
+        )
+        textView.typingAttributes = RowStyle.noteAttributes(
+            font: RowStyle.font, lineHeight: RowStyle.pageNoteLineHeight, color: RowStyle.secondaryText
+        )
     }
 
     // MARK: NSTextViewDelegate
@@ -151,7 +159,17 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
         store.breakTypingRun()
     }
 
+    func rowTextViewBreakTypingRun(_ view: RowTextView) {
+        store.breakTypingRun()
+    }
+
     func rowTextViewDidBlur(_ view: RowTextView) {}
+
+    func rowTextViewDidToggleMarkers(_ view: RowTextView) {
+        restyle()
+        // The note may take more or fewer lines now.
+        scrollView.invalidateIntrinsicContentSize()
+    }
 
     func rowTextView(_ view: RowTextView, didClickTag name: String) {
         store.toggleTagSearch(name)

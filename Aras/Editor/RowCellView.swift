@@ -13,6 +13,9 @@ protocol RowCellDelegate: AnyObject {
     /// Returns whether the paste was handled.
     func rowCell(_ cell: RowCellView, pasteMultiline text: String) -> Bool
     func rowCellDidFocus(_ cell: RowCellView)
+    func rowCellBreakTypingRun(_ cell: RowCellView)
+    /// The Markdown markers came or went, and the text wraps differently for it.
+    func rowCellDidRewrap(_ cell: RowCellView)
     func rowCellDidToggleDisclosure(_ cell: RowCellView)
     func rowCellDidClickBullet(_ cell: RowCellView)
     func rowCell(_ cell: RowCellView, didClickTag name: String)
@@ -33,7 +36,7 @@ protocol RowCellDelegate: AnyObject {
 /// the note under it.
 final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHandling {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("RowCell")
-    private static let indentWidth: CGFloat = 22
+    private static let indentWidth: CGFloat = 24
 
     let rowTextView = RowTextView.make()
     weak var delegate: RowCellDelegate?
@@ -63,6 +66,8 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     private var trailing: NSLayoutConstraint?
     private var isCompleted = false
     private var isHeading = false
+    /// Whether the row groups others further in.
+    private var isParent = false
     private var depth = 0
     private var showsHalo = false
     /// Whether the row shows as part of a selection of whole rows.
@@ -113,6 +118,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         var sectionTitle: String?
         var crumb: String?
         var isNoteOpen: Bool
+        var hasGapAbove: Bool
     }
 
     override init(frame frameRect: NSRect) {
@@ -128,7 +134,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             button.translatesAutoresizingMaskIntoConstraints = false
             addSubview(button)
         }
-        disclosure.contentTintColor = .tertiaryLabelColor
+        disclosure.contentTintColor = RowStyle.glyph
         bullet.onDrag = { [weak self] event in
             guard let self else { return }
             delegate?.rowCell(self, beginDragWith: event)
@@ -139,14 +145,14 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         addSubview(rowTextView)
 
         meta.font = RowStyle.metaFont
-        meta.textColor = .secondaryLabelColor
+        meta.textColor = RowStyle.secondaryText
         meta.translatesAutoresizingMaskIntoConstraints = false
         meta.setContentHuggingPriority(.required, for: .horizontal)
         meta.setContentCompressionResistancePriority(.required, for: .horizontal)
         addSubview(meta)
 
         sectionLabel.font = .systemFont(ofSize: 11, weight: .semibold)
-        sectionLabel.textColor = .secondaryLabelColor
+        sectionLabel.textColor = RowStyle.secondaryText
         sectionLabel.translatesAutoresizingMaskIntoConstraints = false
         sectionLabel.isHidden = true
         addSubview(sectionLabel)
@@ -216,8 +222,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
 
     /// `meta` is the short note at the row's right edge: task progress, a hidden
     /// child count or a due date. `sectionTitle` and `crumb` are for a flat
-    /// list, where a row is shown away from its place in the outline. Returns whether the row changed, so a row
-    /// that is already right costs nothing to configure again.
+    /// list, where a row is shown away from its place in the outline.
+    /// `hasGapAbove` is for a row that starts or follows a group of rows.
+    /// Returns whether the row changed, so a row that is already right costs
+    /// nothing to configure again.
     @discardableResult
     func configure(
         node: OutlineNode,
@@ -228,7 +236,8 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         search: OutlineSearch = OutlineSearch(),
         sectionTitle: String? = nil,
         crumb crumbText: String? = nil,
-        isNoteOpen: Bool = false
+        isNoteOpen: Bool = false,
+        hasGapAbove: Bool = false
     ) -> Bool {
         let wanted = Shown(
             node: node,
@@ -239,7 +248,8 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             search: search,
             sectionTitle: sectionTitle,
             crumb: crumbText,
-            isNoteOpen: isNoteOpen
+            isNoteOpen: isNoteOpen,
+            hasGapAbove: hasGapAbove
         )
         guard wanted != shown else { return false }
         shown = wanted
@@ -247,10 +257,13 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         sectionLabel.isHidden = sectionTitle == nil
         crumb.attributedTitle = NSAttributedString(string: crumbText ?? "", attributes: [
             .font: NSFont.systemFont(ofSize: 12),
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .foregroundColor: RowStyle.secondaryText,
         ])
         crumb.isHidden = crumbText == nil
+        isHeading = depth == 0 && hasChildren
+        isParent = depth > 0 && hasChildren
         extraTop = (sectionTitle == nil ? 0 : Self.sectionHeight) + (crumbText == nil ? 0 : Self.crumbHeight)
+            + (hasGapAbove ? RowStyle.groupGap : 0)
         textTop?.constant = RowStyle.topPadding + extraTop
         firstLine?.constant = Self.firstLineCenter + extraTop
         if nodeID != node.id {
@@ -260,11 +273,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         nodeID = node.id
         self.search = search
         isCompleted = node.isCompleted
-        isHeading = depth == 0 && hasChildren
         self.depth = depth
         showsHalo = node.kind == .bullet && node.isCollapsed && hasChildren
         meta.stringValue = text
-        meta.textColor = metaIsUrgent ? .systemOrange : .secondaryLabelColor
+        meta.textColor = metaIsUrgent ? RowStyle.urgentText : RowStyle.secondaryText
         updateInsets()
         needsDisplay = true
 
@@ -277,13 +289,13 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         case .bullet:
             Self.set(
                 symbol("circle.fill", size: 5),
-                tint: node.isCollapsed && hasChildren ? .labelColor : .secondaryLabelColor,
+                tint: node.isCollapsed && hasChildren ? .labelColor : RowStyle.glyph,
                 on: bullet
             )
         case .task:
             Self.set(
-                symbol(node.isCompleted ? "checkmark.circle.fill" : "circle", size: 13),
-                tint: node.isCompleted ? .controlAccentColor : .secondaryLabelColor,
+                symbol(node.isCompleted ? "checkmark.circle.fill" : "circle", size: 14),
+                tint: node.isCompleted ? .controlAccentColor : RowStyle.glyph,
                 on: bullet
             )
         }
@@ -303,7 +315,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         if showsPreview {
             let line = search.preview(of: node.note)
             let text = NSMutableAttributedString(string: line)
-            RowStyle.applyNote(to: text, color: .secondaryLabelColor, highlights: search.ranges(in: line))
+            RowStyle.applyNote(to: text, color: RowStyle.secondaryText, highlights: search.ranges(in: line))
             text.addAttribute(.paragraphStyle, value: Self.oneLine, range: NSRange(location: 0, length: text.length))
             notePreview.attributedStringValue = text
         }
@@ -347,27 +359,40 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
 
     private func restyleNote() {
         guard let noteTextView, let storage = noteTextView.textStorage else { return }
-        RowStyle.applyNote(to: storage, highlights: search.ranges(in: storage.string))
-        noteTextView.typingAttributes = [.font: RowStyle.noteFont, .foregroundColor: NSColor.labelColor]
+        RowStyle.applyNote(
+            to: storage, showsMarkers: noteTextView.showsMarkers, highlights: search.ranges(in: storage.string)
+        )
+        noteTextView.typingAttributes = RowStyle.noteAttributes()
         noteTextView.invalidateIntrinsicContentSize()
     }
 
     private static let noteGap: CGFloat = 1
     private static let oneLine: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
+        style.setParagraphStyle(RowStyle.paragraphStyle(lineHeight: RowStyle.noteLineHeight))
         style.lineBreakMode = .byTruncatingTail
         return style
     }()
 
     private func restyle() {
         guard let storage = rowTextView.textStorage else { return }
+        // Bold words would not stand out in a row that is heavy all over.
+        let hasBold = (isHeading || isParent)
+            && InlineMarkdown.spans(in: storage.string).contains { $0.style == .bold }
+        var emphasis = RowStyle.Emphasis.none
+        if isHeading {
+            emphasis = hasBold ? .plainHeading : .heading
+        } else if isParent, !hasBold {
+            emphasis = .parent
+        }
         RowStyle.apply(
             to: storage,
             isCompleted: isCompleted,
-            isHeading: isHeading,
+            emphasis: emphasis,
+            showsMarkers: rowTextView.showsMarkers,
             highlights: search.ranges(in: storage.string)
         )
-        rowTextView.typingAttributes = RowStyle.baseAttributes(isCompleted: isCompleted, isHeading: isHeading)
+        rowTextView.typingAttributes = RowStyle.baseAttributes(isCompleted: isCompleted, emphasis: emphasis)
         rowTextView.invalidateIntrinsicContentSize()
     }
 
@@ -468,7 +493,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
 
         // One hairline per ancestor, under that ancestor's bullet. Rows touch,
         // so the lines join into continuous indent guides.
-        NSColor.separatorColor.setFill()
+        RowStyle.guide.setFill()
         for level in 0..<depth {
             let x = floor(bulletCenter(depth: level))
             NSRect(x: x, y: 0, width: 1, height: bounds.height).fill()
@@ -477,6 +502,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         if !sectionLabel.isHidden {
             // A rule under the group's title, as wide as the column.
             let inset = columnInset
+            NSColor.separatorColor.setFill()
             NSRect(x: inset + 35, y: bounds.height - Self.sectionHeight + 2, width: bounds.width - 2 * inset - 51, height: 1)
                 .fill()
         }
@@ -566,9 +592,25 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         delegate?.rowCellDidFocus(self)
     }
 
+    func rowTextViewBreakTypingRun(_ view: RowTextView) {
+        delegate?.rowCellBreakTypingRun(self)
+    }
+
     func rowTextViewDidBlur(_ view: RowTextView) {
         if view.isNote {
             delegate?.rowCellDidLeaveNote(self)
+        }
+    }
+
+    func rowTextViewDidToggleMarkers(_ view: RowTextView) {
+        let height = view.intrinsicContentSize.height
+        if view.isNote {
+            restyleNote()
+        } else {
+            restyle()
+        }
+        if view.intrinsicContentSize.height != height {
+            delegate?.rowCellDidRewrap(self)
         }
     }
 

@@ -9,6 +9,9 @@ struct ArasApp: App {
         Window("Aras", id: "main") {
             ContentView(store: store)
         }
+        // Tall enough for a new user to see the whole guide and the row under it.
+        .defaultSize(width: 860, height: 720)
+        .windowToolbarStyle(.unifiedCompact)
         .commands {
             OutlineCommands(store: store)
         }

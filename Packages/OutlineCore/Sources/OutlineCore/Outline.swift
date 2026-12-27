@@ -400,7 +400,9 @@ public struct Outline: Equatable, Sendable {
     public mutating func toggleCollapsed(_ id: UUID) {
         guard let slot = slotOf[id], !below[slot].isEmpty else { return }
         records[slot].isCollapsed.toggle()
-        touch(slot)
+        // How a node is shown is not a change to it, and must not make an
+        // older edit look newer when two devices are synced.
+        revision += 1
     }
 
     /// Moves a node to `index` among the children of `parent`. The index counts
@@ -533,6 +535,174 @@ public struct Outline: Equatable, Sendable {
         revision += 1
     }
 
+    // MARK: Syncing
+
+    /// Dates every node that differs from `old` as changed now. Undo and a
+    /// restored backup put old nodes back, but to other devices that is the
+    /// newest change there is.
+    public mutating func markChanges(since old: Outline, now: Date = Date()) {
+        for range in records.indicesNotShared(with: old.records) {
+            for slot in range where slotOf[ids[slot]] == slot {
+                if let oldSlot = old.slotOf[ids[slot]], old.records[oldSlot].isSynced(with: records[slot]) { continue }
+                records[slot].modifiedAt = now
+            }
+        }
+    }
+
+    func contains(_ id: UUID) -> Bool { slotOf[id] != nil }
+
+    func parentID(of id: UUID) -> UUID? { slotOf[id].flatMap { records[$0].parentID } }
+
+    func sortKey(of id: UUID) -> String? { slotOf[id].map { records[$0].sortKey } }
+
+    func anyChild(of id: UUID, where matches: (UUID) -> Bool) -> Bool {
+        slotOf[id].map { below[$0].contains { matches(ids[$0]) } } ?? false
+    }
+
+    /// Adds a node as the next sibling of another.
+    mutating func insert(_ node: OutlineNode, below id: UUID) {
+        guard slotOf[node.id] == nil, let slot = slotOf[id] else { return }
+        let parent = records[slot].parentID
+        let index = slots(under: parent).firstIndex(of: slot).map { $0 + 1 }
+        place(addSlot(for: node), under: parent, at: index)
+    }
+
+    /// Adds or changes many nodes and removes others, as one change. Nodes
+    /// keep the sort keys they come with. Every parent must be in the outline
+    /// or among `upserts`, and a removed node must leave no child behind.
+    ///
+    /// Only the lists of children that change are rebuilt, each of them once.
+    mutating func apply(_ upserts: [UUID: OutlineNode], removing removals: [UUID: OutlineNode]) {
+        /// Slots that leave the list they are in, if they are in one.
+        var leaving = Set<Int>()
+        var entering: [(slot: Int, parent: UUID?)] = []
+        var changedParents = Set<UUID?>()
+        var hasChanged = false
+
+        for id in removals.keys {
+            guard let slot = slotOf[id] else { continue }
+            leaving.insert(slot)
+            changedParents.insert(records[slot].parentID)
+        }
+        for (id, node) in upserts {
+            guard let slot = slotOf[id] else {
+                entering.append((addSlot(for: node), node.parentID))
+                changedParents.insert(node.parentID)
+                continue
+            }
+            let old = records[slot]
+            if old == node { continue }
+            hasChanged = true
+            records[slot] = node
+            if old.text != node.text || old.note != node.note {
+                searchable[slot] = SearchableText(node.text, note: node.note)
+            }
+            if old.parentID != node.parentID || old.sortKey != node.sortKey {
+                leaving.insert(slot)
+                entering.append((slot, node.parentID))
+                changedParents.insert(old.parentID)
+                changedParents.insert(node.parentID)
+            }
+        }
+        guard hasChanged || !leaving.isEmpty || !entering.isEmpty else { return }
+        revision += 1
+
+        if !leaving.isEmpty {
+            for parent in changedParents {
+                editSlots(under: parent) { slots, _, _ in slots.removeAll { leaving.contains($0) } }
+            }
+        }
+        for (slot, parent) in entering {
+            if let parent, let parentSlot = slotOf[parent] {
+                below[parentSlot].append(slot)
+            } else {
+                top.append(slot)
+            }
+        }
+        for parent in changedParents {
+            editSlots(under: parent) { slots, records, ids in Self.sortBySortKey(&slots, records: records, ids: ids) }
+        }
+        for id in removals.keys {
+            guard let slot = slotOf[id] else { continue }
+            below[slot] = []
+            free(slot)
+        }
+    }
+
+    private mutating func editSlots(
+        under parent: UUID?,
+        _ edit: (inout ContiguousArray<Int>, ChunkedArray<OutlineNode>, ContiguousArray<UUID>) -> Void
+    ) {
+        guard let parent else { return edit(&top, records, ids) }
+        guard let slot = slotOf[parent] else { return }
+        edit(&below[slot], records, ids)
+    }
+
+    /// Rows added in the same place on two devices get the same or
+    /// alternating sort keys. This puts the ones `isNew` picks, which no other
+    /// device has seen, below the ones that arrived and keeps each group
+    /// together. It looks only at the rows around `arrivals`, all of which
+    /// must be children of `parent`.
+    ///
+    /// Returns the rows it moved, as they were.
+    mutating func separateRuns(
+        under parent: UUID?,
+        arrivals: Set<UUID>,
+        isNew: (UUID) -> Bool
+    ) -> [OutlineNode] {
+        var moved: [OutlineNode] = []
+        let siblings = slots(under: parent)
+        func isLoose(_ index: Int) -> Bool {
+            let id = ids[siblings[index]]
+            return arrivals.contains(id) || isNew(id)
+        }
+        var result = siblings
+        var hasMoved = false
+        var end = 0
+        for index in arrivals.compactMap({ position(of: $0, in: siblings) }).sorted() where index >= end {
+            // The stretch around it, between two rows that both devices already had.
+            var start = index
+            while start > end, isLoose(start - 1) { start -= 1 }
+            end = index + 1
+            while end < siblings.count, isLoose(end) { end += 1 }
+
+            let stretch = siblings[start..<end]
+            let new = stretch.filter { isNew(ids[$0]) }
+            guard let first = new.first, let last = new.last else { continue }
+            let range = records[first].sortKey...records[last].sortKey
+            let others = stretch.filter { !isNew(ids[$0]) }
+            guard others.contains(where: { range.contains(records[$0].sortKey) }), let lastOther = others.last else {
+                continue
+            }
+            let lower = records[lastOther].sortKey
+            let upper = end < siblings.count ? records[siblings[end]].sortKey : nil
+            if let upper, upper <= lower { continue }
+            for (slot, key) in zip(new, FractionalIndex.keys(new.count, between: lower, and: upper)) {
+                moved.append(records[slot])
+                records[slot].sortKey = key
+            }
+            result.replaceSubrange(start..<end, with: others + new)
+            hasMoved = true
+        }
+        guard hasMoved else { return [] }
+        revision += 1
+        editSlots(under: parent) { slots, _, _ in slots = result }
+        return moved
+    }
+
+    /// Where a node is among siblings that are in order.
+    private func position(of id: UUID, in siblings: ContiguousArray<Int>) -> Int? {
+        guard let slot = slotOf[id] else { return nil }
+        let key = records[slot].sortKey
+        var low = 0
+        var high = siblings.count
+        while low < high {
+            let middle = (low + high) / 2
+            if records[siblings[middle]].sortKey < key { low = middle + 1 } else { high = middle }
+        }
+        return siblings[low...].firstIndex(of: slot)
+    }
+
     // MARK: Private
 
     /// The slots of the children of `parent`, or of the top level for `nil`.
@@ -596,7 +766,18 @@ public struct Outline: Equatable, Sendable {
         let siblings = parentSlot.map { below[$0] } ?? top
         let position = min(max(index ?? siblings.count, 0), siblings.count)
         let lower = position > 0 ? records[siblings[position - 1]].sortKey : nil
-        let upper = position < siblings.count ? records[siblings[position]].sortKey : nil
+        var upper = position < siblings.count ? records[siblings[position]].sortKey : nil
+        if let low = lower, let high = upper, low >= high {
+            // Both sides have the same key, given to them on two devices, and
+            // nothing sorts between. Move the later ones up to make room.
+            let end = siblings[position...].firstIndex { records[$0].sortKey > low } ?? siblings.count
+            let limit = end < siblings.count ? records[siblings[end]].sortKey : nil
+            let keys = FractionalIndex.keys(end - position, between: low, and: limit)
+            for (sibling, key) in zip(siblings[position..<end], keys) {
+                records[sibling].sortKey = key
+            }
+            upper = keys.first
+        }
         if let parentSlot {
             below[parentSlot].insert(slot, at: position)
         } else {

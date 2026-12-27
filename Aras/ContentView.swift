@@ -6,6 +6,10 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if hasBanner || hasHeader {
+                // Keeps a banner, the filter or a page header clear of the toolbar items.
+                Color.clear.frame(height: Self.titleBarHeight)
+            }
             StorageWarnings(store: store)
             if store.isSearching {
                 FilterPill(store: store)
@@ -19,7 +23,9 @@ struct ContentView: View {
                 store: store,
                 rootID: store.zoomRootID,
                 query: store.searchQuery,
-                showsToday: store.isShowingToday
+                showsToday: store.isShowingToday,
+                // With nothing above them, the rows start where a page header would.
+                topInset: hasBanner || hasHeader ? 8 : Self.titleBarHeight + PageHeader.top
             )
             .overlay(alignment: .bottom) {
                 if let notice = store.moveNotice {
@@ -27,13 +33,21 @@ struct ContentView: View {
                 }
             }
         }
+        // The window has no bar: the outline runs to its top edge, and the
+        // traffic lights and the Today button float over it.
+        .ignoresSafeArea(.container, edges: .top)
+        .toolbar(removing: .title)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
+            ToolbarSpacer(.flexible)
             ToolbarItem(placement: .primaryAction) {
                 Toggle(isOn: Binding(get: { store.isShowingToday }, set: { _ in store.toggleToday() })) {
                     Label("Today", systemImage: "calendar")
                 }
                 .help("Tasks due today or overdue (⌘T)")
             }
+            // A bare icon, with no glass behind it.
+            .sharedBackgroundVisibility(.hidden)
         }
         .frame(minWidth: 480, minHeight: 360)
         .background(Color(nsColor: .textBackgroundColor))
@@ -61,6 +75,14 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
             store.dayChanged()
         }
+    }
+
+    /// The strip at the top of the window that the traffic lights and the Today button sit in.
+    private static let titleBarHeight: CGFloat = 28
+
+    private var hasHeader: Bool { store.isShowingToday || store.zoomRootID != nil }
+    private var hasBanner: Bool {
+        store.isSearching || store.loadProblem != nil || store.backupError != nil || store.saveError != nil
     }
 }
 
@@ -198,6 +220,20 @@ private struct FilterPill: View {
     }
 }
 
+/// What the title of a page is set in, for the Today list and a zoomed bullet alike.
+@MainActor
+private enum PageHeader {
+    static let titleFont = Font.system(size: 28, weight: .bold)
+    static let titleTracking: CGFloat = -0.5
+    /// Between the breadcrumb, the title and the note.
+    static let gap: CGFloat = 6
+    /// Room above the breadcrumb, so the page starts clear of the toolbar.
+    static let top: CGFloat = 28
+    /// Room under the header, which sets it apart from the rows.
+    static let bottom: CGFloat = 16
+    static let secondary = Color(nsColor: RowStyle.secondaryText)
+}
+
 /// The title of the Today list, with a way back to the outline.
 private struct TodayHeader: View {
     let store: OutlineStore
@@ -205,7 +241,7 @@ private struct TodayHeader: View {
     var body: some View {
         // Read so the date below is drawn again when the day changes.
         let _ = store.dayChanges
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: PageHeader.gap) {
             Button {
                 store.toggleToday()
             } label: {
@@ -216,21 +252,21 @@ private struct TodayHeader: View {
             }
             .buttonStyle(.plain)
             .font(.system(size: 12))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(PageHeader.secondary)
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Today")
-                    .font(.system(size: 26, weight: .semibold))
-                    .tracking(-0.4)
+                    .font(PageHeader.titleFont)
+                    .tracking(PageHeader.titleTracking)
                 Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
                     .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PageHeader.secondary)
             }
         }
         // Lines up with the bullets of the rows below.
         .padding(.horizontal, 35)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        .padding(.top, PageHeader.top)
+        .padding(.bottom, PageHeader.bottom)
         .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
         .frame(maxWidth: .infinity)
     }
@@ -248,7 +284,7 @@ private struct ZoomHeader: View {
 
     var body: some View {
         if let rootID = store.zoomRootID, let root = store.outline[rootID] {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: PageHeader.gap) {
                 HStack(spacing: 4) {
                     crumb("Home", target: nil)
                     ForEach(store.outline.ancestors(of: rootID)) { ancestor in
@@ -257,20 +293,19 @@ private struct ZoomHeader: View {
                     }
                 }
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PageHeader.secondary)
 
                 Text(title(of: root))
-                    .font(.system(size: 26, weight: .semibold))
-                    .tracking(-0.4)
+                    .font(PageHeader.titleFont)
+                    .tracking(PageHeader.titleTracking)
                     .lineLimit(2)
 
                 PageNote(store: store, id: rootID, note: root.note)
-                    .padding(.top, 4)
             }
             // Lines up with the bullets of the top-level rows below.
             .padding(.horizontal, 35)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
+            .padding(.top, PageHeader.top)
+            .padding(.bottom, PageHeader.bottom)
             .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
