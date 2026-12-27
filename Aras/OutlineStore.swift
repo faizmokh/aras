@@ -2,10 +2,11 @@ import Foundation
 import Observation
 import OutlineCore
 
-/// Where the caret is: which row, and the UTF-16 offset inside it.
+/// Where the caret is: which row, and the UTF-16 offset inside its text or note.
 struct EditorFocus: Equatable {
     var id: UUID
     var caret: Int
+    var inNote = false
 }
 
 /// The outline file could not be read at launch.
@@ -13,6 +14,12 @@ struct LoadProblem: Equatable {
     /// Where the unreadable file was moved. Nil if it could not be moved, in
     /// which case it is left in place and nothing is saved.
     var backupURL: URL?
+}
+
+/// Says that rows went somewhere out of sight, with a way to take it back.
+struct MoveNotice: Equatable {
+    let id = UUID()
+    var text: String
 }
 
 /// How a change is recorded for undo.
@@ -41,6 +48,13 @@ final class OutlineStore {
     /// Whether the command palette is showing, and what is typed in it.
     private(set) var isPaletteOpen = false
     var paletteQuery = ""
+    /// The rows the palette is choosing a new parent for. Empty while it is
+    /// the ordinary palette.
+    private(set) var movingIDs: [UUID] = []
+    /// Goes up each time the palette opens, so it starts afresh.
+    private(set) var paletteOpenings = 0
+    /// Shown after "Move to…" until the outline changes again.
+    private(set) var moveNotice: MoveNotice?
     /// Where the caret was when the palette opened.
     @ObservationIgnored private var focusBeforePalette: EditorFocus?
 
@@ -95,14 +109,25 @@ final class OutlineStore {
     /// Called before the window moves to a row, with the row and the bullet
     /// the window will be zoomed into.
     @ObservationIgnored var onJump: ((UUID, UUID?) -> Void)?
+    /// Moves rows under another parent, or to the top level for `nil`, and
+    /// returns whether they moved. Set by the editor.
+    @ObservationIgnored var moveHandler: (([UUID], UUID?) -> Bool)?
     /// Called as the filter is cleared, before the query is emptied.
     @ObservationIgnored var onSearchEnded: (() -> Void)?
+
+    /// Puts the caret in the note under the title of the zoomed page, and says
+    /// where it is while it is there. Set by the note.
+    @ObservationIgnored var focusPageNote: ((Int) -> Void)?
+    @ObservationIgnored var pageNoteCaret: (() -> Int?)?
+    /// Puts the caret in the first row. Set by the editor.
+    @ObservationIgnored var leavePageNote: (() -> Void)?
 
     @ObservationIgnored private var typingRunID: UUID?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private let fileURL: URL
 
     init() {
+        // Keep the original storage directory so existing outlines and backups stay accessible.
         let url = URL.applicationSupportDirectory
             .appending(path: "Kerja", directoryHint: .isDirectory)
             .appending(path: "outline.json")
@@ -114,7 +139,9 @@ final class OutlineStore {
 
         guard FileManager.default.fileExists(atPath: url.path) else {
             // First launch.
-            outline = .sample
+            let first = Outline.firstLaunch()
+            outline = first.outline
+            Self.rememberGuide(first.guide)
             return
         }
         do {
@@ -122,8 +149,10 @@ final class OutlineStore {
             // What is on disk is this outline, so quitting unchanged writes nothing.
             writer.noteWritten(version: 0)
         } catch {
-            NSLog("Kerja could not read the outline: \(error)")
-            outline = .sample
+            NSLog("Aras could not read the outline: \(error)")
+            let first = Outline.firstLaunch()
+            outline = first.outline
+            Self.rememberGuide(first.guide)
             // The file may still hold the user's outline. Move it out of the
             // way so the next save cannot replace it.
             let backup = url.deletingLastPathComponent()
@@ -132,7 +161,7 @@ final class OutlineStore {
                 try FileManager.default.moveItem(at: url, to: backup)
                 loadProblem = LoadProblem(backupURL: backup)
             } catch {
-                NSLog("Kerja could not set the unreadable outline aside: \(error)")
+                NSLog("Aras could not set the unreadable outline aside: \(error)")
                 isSavingBlocked = true
                 loadProblem = LoadProblem(backupURL: nil)
             }
@@ -200,9 +229,9 @@ final class OutlineStore {
                 registerUndo(restoring: Snapshot(outline: outline, focus: focusProvider?()))
                 typingRunID = id
             }
-            let hadTag = outline[id]?.text.contains("#") ?? true
+            let hadTag = mayHaveTag(id)
             result = change(&outline)
-            tagsMayHaveChanged = hadTag || outline[id]?.text.contains("#") ?? true
+            tagsMayHaveChanged = hadTag || mayHaveTag(id)
 
         case .structural:
             typingRunID = nil
@@ -217,9 +246,15 @@ final class OutlineStore {
             if tagsMayHaveChanged {
                 tagCache = [:]
             }
+            moveNotice = nil
             scheduleSave()
         }
         return result
+    }
+
+    private func mayHaveTag(_ id: UUID) -> Bool {
+        guard let node = outline[id] else { return true }
+        return node.text.contains("#") || node.note.contains("#")
     }
 
     /// How many rows under `root` match a search. The editor runs the same
@@ -259,7 +294,10 @@ final class OutlineStore {
         // menu takes Command-Return before the palette sees it, and there it
         // means "filter by what is typed".
         guard !isPaletteOpen else {
-            if command == .toggleCompleted {
+            if command == .moveTo, movingIDs.isEmpty {
+                closePalette()
+                commandHandler?(command)
+            } else if command == .toggleCompleted, movingIDs.isEmpty {
                 applyFilter(paletteQuery)
             }
             return
@@ -301,7 +339,51 @@ final class OutlineStore {
         }
         focusBeforePalette = focusProvider?()
         paletteQuery = searchQuery
+        paletteOpenings += 1
         isPaletteOpen = true
+    }
+
+    // MARK: Move to…
+
+    /// Opens the palette to choose where `ids` go.
+    func chooseDestination(for ids: [UUID]) {
+        guard !ids.isEmpty, !isPaletteOpen else { return }
+        focusBeforePalette = focusProvider?()
+        paletteQuery = ""
+        movingIDs = ids
+        paletteOpenings += 1
+        isPaletteOpen = true
+    }
+
+    /// Sends the rows the palette was opened for to the end of `parent`, or of
+    /// the top level for `nil`. `title` is what the notice calls it.
+    func moveChosenRows(to parent: UUID?, title: String) {
+        let ids = movingIDs
+        guard outline.canMove(ids, under: parent) else { return }
+        closePalette(restoringFocus: false)
+        guard moveHandler?(ids, parent) == true else { return }
+        if let parent {
+            let recent = [parent.uuidString] + recentDestinationIDs.filter { $0 != parent.uuidString }
+            UserDefaults.standard.set(Array(recent.prefix(20)), forKey: Self.recentDestinationsKey)
+        }
+        moveNotice = MoveNotice(text: "Moved \(ids.count == 1 ? "1 row" : "\(ids.count) rows") to \(title)")
+    }
+
+    func dismissMoveNotice() {
+        moveNotice = nil
+    }
+
+    private static let recentDestinationsKey = "RecentMoveDestinations"
+
+    private var recentDestinationIDs: [String] {
+        UserDefaults.standard.stringArray(forKey: Self.recentDestinationsKey) ?? []
+    }
+
+    /// Where rows were last moved to, newest first, leaving out what cannot
+    /// take the rows being moved.
+    var recentDestinations: [UUID] {
+        let usable = recentDestinationIDs.compactMap(UUID.init).filter { outline.canMove(movingIDs, under: $0) }
+        return Array(usable.prefix(5))
     }
 
     /// Closes the palette. The caret goes back where it was unless the caller
@@ -309,6 +391,7 @@ final class OutlineStore {
     func closePalette(restoringFocus: Bool = true) {
         guard isPaletteOpen else { return }
         isPaletteOpen = false
+        movingIDs = []
         let focus = focusBeforePalette
         focusBeforePalette = nil
         if restoringFocus {
@@ -348,6 +431,12 @@ final class OutlineStore {
                 root = zoomRootID
             }
         }
+        show(id, zoomedTo: root)
+    }
+
+    /// Leaves any filter or Today, zooms into `root` and puts the caret in `id`.
+    func show(_ id: UUID, zoomedTo root: UUID?) {
+        closePalette(restoringFocus: false)
         onJump?(id, root)
         searchQuery = ""
         isSearching = false
@@ -395,6 +484,7 @@ final class OutlineStore {
                 store.typingRunID = nil
                 store.version += 1
                 store.tagCache = [:]
+                store.moveNotice = nil
                 if let root = store.zoomRootID, store.outline[root] == nil {
                     store.zoomRootID = nil
                 }
@@ -441,7 +531,7 @@ final class OutlineStore {
                 saveError = nil
             }
             if let backupFailure {
-                NSLog("Kerja could not back up the outline: \(backupFailure)")
+                NSLog("Aras could not back up the outline: \(backupFailure)")
                 if !ignoresBackupErrors {
                     backupError = backupFailure.localizedDescription
                 }
@@ -449,7 +539,7 @@ final class OutlineStore {
                 backupError = nil
             }
         case .failure(let error):
-            NSLog("Kerja could not save the outline: \(error)")
+            NSLog("Aras could not save the outline: \(error)")
             saveError = error.localizedDescription
         }
     }
@@ -503,23 +593,5 @@ private final class OutlineFileWriter: @unchecked Sendable {
         try OutlineFile.data(for: outline).write(to: url, options: .atomic)
         writtenVersion = version
         return backupFailure
-    }
-}
-
-extension Outline {
-    /// What a new user sees on first launch.
-    static var sample: Outline {
-        var outline = Outline()
-        let welcome = outline.insert(text: "Welcome to **Kerja**")
-        outline.insert(text: "Press *Return* for a new bullet", parent: welcome)
-        outline.insert(text: "Press `Tab` and `Shift-Tab` to indent and outdent", parent: welcome)
-        outline.insert(text: "Click a bullet, or press `Command-]`, to zoom into it", parent: welcome)
-        outline.insert(text: "The **Outline** menu lists every shortcut", parent: welcome)
-        outline.insert(text: "Tag rows like #work or #home, then click a tag to filter by it", parent: welcome)
-        let tasks = outline.insert(text: "Tasks")
-        outline.insert(text: "Type `[]` and a space to start a task", kind: .task, parent: tasks)
-        outline.insert(text: "Press Command-Return to complete one", kind: .task, parent: tasks)
-        outline.insert(text: "Type `@fri`, `@tomorrow` or `@+3d` and a space to set a due date", kind: .task, parent: tasks)
-        return outline
     }
 }

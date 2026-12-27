@@ -4,6 +4,10 @@ import OutlineCore
 @MainActor
 protocol RowCellDelegate: AnyObject {
     func rowCell(_ cell: RowCellView, didChangeText text: String)
+    func rowCell(_ cell: RowCellView, didChangeNote note: String)
+    func rowCellDidClickNote(_ cell: RowCellView)
+    /// The caret left the note.
+    func rowCellDidLeaveNote(_ cell: RowCellView)
     /// Returns whether the command was handled.
     func rowCell(_ cell: RowCellView, perform command: RowCommand) -> Bool
     /// Returns whether the paste was handled.
@@ -25,7 +29,8 @@ protocol RowCellDelegate: AnyObject {
     func rowCell(_ cell: RowCellView, beginDragWith event: NSEvent)
 }
 
-/// One row of the outline: disclosure arrow, bullet or checkbox, and the text.
+/// One row of the outline: disclosure arrow, bullet or checkbox, and the text, with
+/// the note under it.
 final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHandling {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("RowCell")
     private static let indentWidth: CGFloat = 22
@@ -41,6 +46,15 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     private let sectionLabel = NSTextField(labelWithString: "")
     /// Where the row lives in the outline, shown above it in a flat list.
     private let crumb = NSButton()
+    /// The note on one line, while the caret is somewhere else.
+    private let notePreview = NotePreviewField(labelWithString: "")
+    /// The whole note, to type in. Made when a note is first opened in this
+    /// cell, since most rows never need one.
+    private(set) var noteTextView: RowTextView?
+    /// Holds the text to the bottom of the row, or to the preview below it.
+    private var textBottom: NSLayoutConstraint?
+    /// Holds the open note to the bottom of the row.
+    private var noteBottom: NSLayoutConstraint?
     private var textTop: NSLayoutConstraint?
     private var firstLine: NSLayoutConstraint?
     /// The height the section title and breadcrumb add above the text.
@@ -59,6 +73,32 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             }
         }
     }
+    /// Whether the row is on the move. It fades where it was.
+    var isBeingDragged = false {
+        didSet {
+            if isBeingDragged != oldValue {
+                alphaValue = isBeingDragged ? 0.35 : 1
+            }
+        }
+    }
+    /// Whether dragged rows would go under this one.
+    var isDropParent = false {
+        didSet {
+            if isDropParent != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+    /// How much of the row's right end the note there takes up.
+    var metaWidth: CGFloat {
+        meta.stringValue.isEmpty ? 0 : ceil(meta.intrinsicContentSize.width)
+    }
+    var isDraggable: Bool {
+        get { bullet.isDraggable }
+        set { bullet.isDraggable = newValue }
+    }
+    /// The band that fades away after the row was dropped.
+    private var flashBand: NSView?
     private var search = OutlineSearch()
     private var shown: Shown?
 
@@ -72,6 +112,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         var search: OutlineSearch
         var sectionTitle: String?
         var crumb: String?
+        var isNoteOpen: Bool
     }
 
     override init(frame frameRect: NSRect) {
@@ -123,6 +164,18 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         crumb.isHidden = true
         addSubview(crumb)
 
+        notePreview.isHidden = true
+        notePreview.translatesAutoresizingMaskIntoConstraints = false
+        notePreview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        notePreview.setAccessibilityLabel("Note")
+        notePreview.onClick = { [weak self] in
+            guard let self else { return }
+            delegate?.rowCellDidClickNote(self)
+        }
+        addSubview(notePreview)
+        let textBottom = rowTextView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -RowStyle.bottomPadding)
+        self.textBottom = textBottom
+
         let textTop = rowTextView.topAnchor.constraint(equalTo: topAnchor, constant: RowStyle.topPadding)
         self.textTop = textTop
         let firstLine = disclosure.centerYAnchor.constraint(equalTo: topAnchor, constant: Self.firstLineCenter)
@@ -149,7 +202,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             bullet.centerYAnchor.constraint(equalTo: disclosure.centerYAnchor),
             rowTextView.leadingAnchor.constraint(equalTo: bullet.trailingAnchor, constant: 4),
             rowTextView.trailingAnchor.constraint(equalTo: meta.leadingAnchor, constant: -12),
-            rowTextView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -RowStyle.bottomPadding),
+            textBottom,
+            notePreview.leadingAnchor.constraint(equalTo: rowTextView.leadingAnchor),
+            notePreview.trailingAnchor.constraint(equalTo: rowTextView.trailingAnchor),
+            notePreview.topAnchor.constraint(equalTo: rowTextView.bottomAnchor, constant: Self.noteGap),
         ])
     }
 
@@ -171,7 +227,8 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         metaIsUrgent: Bool,
         search: OutlineSearch = OutlineSearch(),
         sectionTitle: String? = nil,
-        crumb crumbText: String? = nil
+        crumb crumbText: String? = nil,
+        isNoteOpen: Bool = false
     ) -> Bool {
         let wanted = Shown(
             node: node,
@@ -181,7 +238,8 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             metaIsUrgent: metaIsUrgent,
             search: search,
             sectionTitle: sectionTitle,
-            crumb: crumbText
+            crumb: crumbText,
+            isNoteOpen: isNoteOpen
         )
         guard wanted != shown else { return false }
         shown = wanted
@@ -195,6 +253,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         extraTop = (sectionTitle == nil ? 0 : Self.sectionHeight) + (crumbText == nil ? 0 : Self.crumbHeight)
         textTop?.constant = RowStyle.topPadding + extraTop
         firstLine?.constant = Self.firstLineCenter + extraTop
+        if nodeID != node.id {
+            flashBand?.removeFromSuperview()
+            flashBand = nil
+        }
         nodeID = node.id
         self.search = search
         isCompleted = node.isCompleted
@@ -230,8 +292,72 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             rowTextView.string = node.text
         }
         restyle()
+        showNote(of: node, isOpen: isNoteOpen)
         return true
     }
+
+    /// Shows nothing for a row without a note, one line of a note that is
+    /// closed, and all of one that is open.
+    private func showNote(of node: OutlineNode, isOpen: Bool) {
+        let showsPreview = !isOpen && node.hasNote
+        if showsPreview {
+            let line = search.preview(of: node.note)
+            let text = NSMutableAttributedString(string: line)
+            RowStyle.applyNote(to: text, color: .secondaryLabelColor, highlights: search.ranges(in: line))
+            text.addAttribute(.paragraphStyle, value: Self.oneLine, range: NSRange(location: 0, length: text.length))
+            notePreview.attributedStringValue = text
+        }
+        notePreview.isHidden = !showsPreview
+
+        if isOpen {
+            let noteTextView = noteTextView ?? makeNoteTextView()
+            noteTextView.outlineUndoManager = rowTextView.outlineUndoManager
+            if noteTextView.string != node.note {
+                noteTextView.string = node.note
+            }
+            restyleNote()
+        }
+        noteTextView?.isHidden = !isOpen
+        textBottom?.constant = -RowStyle.bottomPadding
+            - (showsPreview ? Self.noteGap + RowStyle.noteLineHeight : 0)
+        // Never both at once, which could not be satisfied.
+        if isOpen {
+            textBottom?.isActive = false
+            noteBottom?.isActive = true
+        } else {
+            noteBottom?.isActive = false
+            textBottom?.isActive = true
+        }
+    }
+
+    private func makeNoteTextView() -> RowTextView {
+        let view = RowTextView.makeNote()
+        view.delegate = self
+        view.keyHandler = self
+        addSubview(view)
+        noteTextView = view
+        noteBottom = view.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -RowStyle.bottomPadding)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: rowTextView.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: rowTextView.trailingAnchor),
+            view.topAnchor.constraint(equalTo: rowTextView.bottomAnchor, constant: Self.noteGap),
+        ])
+        return view
+    }
+
+    private func restyleNote() {
+        guard let noteTextView, let storage = noteTextView.textStorage else { return }
+        RowStyle.applyNote(to: storage, highlights: search.ranges(in: storage.string))
+        noteTextView.typingAttributes = [.font: RowStyle.noteFont, .foregroundColor: NSColor.labelColor]
+        noteTextView.invalidateIntrinsicContentSize()
+    }
+
+    private static let noteGap: CGFloat = 1
+    private static let oneLine: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return style
+    }()
 
     private func restyle() {
         guard let storage = rowTextView.textStorage else { return }
@@ -299,6 +425,29 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         needsDisplay = true
     }
 
+    /// Shows for a moment that this row is the one that just moved.
+    func flash() {
+        flashBand?.removeFromSuperview()
+        // A row that was just made gets its size later, and the band with it.
+        let band = FlashBand(frame: bounds)
+        band.autoresizingMask = [.width, .height]
+        addSubview(band, positioned: .below, relativeTo: subviews.first)
+        flashBand = band
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.8
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            // With less motion asked for, the band stays and then goes at once.
+            band.animator().alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.99 : 0
+        } completionHandler: { [weak self, weak band] in
+            MainActor.assumeIsolated {
+                band?.removeFromSuperview()
+                if self?.flashBand === band {
+                    self?.flashBand = nil
+                }
+            }
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
@@ -309,6 +458,12 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             NSRect(
                 x: inset + 8, y: 0, width: bounds.width - 2 * inset - 16, height: bounds.height - extraTop
             ).fill()
+        }
+
+        if isDropParent {
+            NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
+            let band = NSRect(x: columnInset + 8, y: 0, width: bounds.width - 2 * columnInset - 16, height: bounds.height)
+            NSBezierPath(roundedRect: band, xRadius: 6, yRadius: 6).fill()
         }
 
         // One hairline per ancestor, under that ancestor's bullet. Rows touch,
@@ -372,6 +527,11 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     // MARK: NSTextViewDelegate
 
     func textDidChange(_ notification: Notification) {
+        if let noteTextView, notification.object as? NSTextView === noteTextView {
+            restyleNote()
+            delegate?.rowCell(self, didChangeNote: noteTextView.string)
+            return
+        }
         restyle()
         delegate?.rowCell(self, didChangeText: rowTextView.string)
     }
@@ -406,11 +566,53 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         delegate?.rowCellDidFocus(self)
     }
 
+    func rowTextViewDidBlur(_ view: RowTextView) {
+        if view.isNote {
+            delegate?.rowCellDidLeaveNote(self)
+        }
+    }
+
     func rowTextView(_ view: RowTextView, didClickTag name: String) {
         delegate?.rowCell(self, didClickTag: name)
     }
 
     func rowTextViewTagNames(_ view: RowTextView) -> [String] {
         delegate?.rowCellTagNames(self) ?? []
+    }
+}
+
+/// One line of a note. A click opens the note.
+private final class NotePreviewField: NSTextField {
+    var onClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .iBeam)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+}
+
+/// The band behind a row that was just dropped, as wide as the column.
+final class FlashBand: NSView {
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let inset = RowCellView.columnInset(width: bounds.width) + 8
+        NSColor.controlAccentColor.withAlphaComponent(0.22).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: 0), xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
     }
 }

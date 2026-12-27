@@ -17,9 +17,13 @@ enum RowCommand {
     case zoomIn
     case zoomOut
     case deleteRow
+    /// Opens the palette to choose another parent.
+    case moveTo
     /// Selects the row as a whole, in place of its text.
     case selectRow
     case selectAllRows
+    /// Goes from the row's text to its note, or back.
+    case toggleNote
     /// Escape. Handled only while there is something to dismiss.
     case cancel
 }
@@ -38,18 +42,32 @@ protocol RowTextViewKeyHandling: AnyObject {
     func rowTextView(_ view: RowTextView, dragSelectingTo point: NSPoint)
     func rowTextViewDidEndDragSelecting(_ view: RowTextView)
     func rowTextViewDidFocus(_ view: RowTextView)
+    func rowTextViewDidBlur(_ view: RowTextView)
     /// A click on a `#tag`. `name` has no `#`.
     func rowTextView(_ view: RowTextView, didClickTag name: String)
     /// Every tag in the outline without its `#`, most used first.
     func rowTextViewTagNames(_ view: RowTextView) -> [String]
 }
 
-/// The text of one bullet. A TextKit 2 text view that grows to fit its content
+/// The text of one bullet, or its note. A TextKit 2 text view that grows to fit its content
 /// and hands outline-level keys to its handler.
 final class RowTextView: NSTextView {
     weak var keyHandler: RowTextViewKeyHandling?
     /// The outline's shared undo history. The view keeps none of its own.
     weak var outlineUndoManager: UndoManager?
+    /// Whether this is a note. A note has as many lines as it likes, so Return
+    /// and the selection keys work as in any text.
+    private(set) var isNote = false
+    private var minimumHeight = RowStyle.lineHeight
+
+    static func makeNote(font: NSFont = RowStyle.noteFont) -> RowTextView {
+        let view = make()
+        view.isNote = true
+        view.font = font
+        view.minimumHeight = ceil(font.ascender - font.descender + font.leading)
+        view.setAccessibilityLabel("Note")
+        return view
+    }
 
     static func make() -> RowTextView {
         let view = RowTextView(usingTextLayoutManager: true)
@@ -80,7 +98,7 @@ final class RowTextView: NSTextView {
     override var intrinsicContentSize: NSSize {
         guard let layoutManager = textLayoutManager else { return super.intrinsicContentSize }
         layoutManager.ensureLayout(for: layoutManager.documentRange)
-        let height = max(layoutManager.usageBoundsForTextContainer.height, RowStyle.lineHeight)
+        let height = max(layoutManager.usageBoundsForTextContainer.height, minimumHeight)
         return NSSize(width: NSView.noIntrinsicMetric, height: ceil(height))
     }
 
@@ -144,8 +162,19 @@ final class RowTextView: NSTextView {
         return became
     }
 
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            keyHandler?.rowTextViewDidBlur(self)
+        }
+        return resigned
+    }
+
     /// Paste, drop and services all read text through here.
     override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if isNote {
+            return super.readSelection(from: pboard, type: type)
+        }
         if keyHandler?.rowTextView(self, pasteRowsFrom: pboard) == true {
             return true
         }
@@ -160,7 +189,7 @@ final class RowTextView: NSTextView {
     /// Select All takes the row's text first, then every row.
     override func selectAll(_ sender: Any?) {
         let length = (string as NSString).length
-        if selectedRange().length == length, keyHandler?.rowTextView(self, handle: .selectAllRows) == true {
+        if !isNote, selectedRange().length == length, keyHandler?.rowTextView(self, handle: .selectAllRows) == true {
             return
         }
         super.selectAll(sender)
@@ -235,6 +264,10 @@ final class RowTextView: NSTextView {
             keyHandler?.rowTextView(self, didClickTag: name)
             return
         }
+        if isNote {
+            super.mouseDown(with: event)
+            return
+        }
         if modifiers == .shift, keyHandler?.rowTextViewExtendSelection(self) == true {
             return
         }
@@ -295,6 +328,8 @@ final class RowTextView: NSTextView {
             command = .moveUp
         } else if flags == [.command, .shift], event.keyCode == 125 {
             command = .moveDown
+        } else if flags == [.shift], [36, 76].contains(event.keyCode), !hasMarkedText() {
+            command = .toggleNote
         } else if flags == [.command], event.keyCode == 36 {
             command = .toggleCompleted
         } else if flags == [.command, .option], event.keyCode == 123 {
@@ -315,6 +350,9 @@ final class RowTextView: NSTextView {
     }
 
     private func rowCommand(for selector: Selector) -> RowCommand? {
+        if isNote {
+            return noteCommand(for: selector)
+        }
         switch selector {
         case #selector(insertNewline(_:)):
             return .split
@@ -330,6 +368,26 @@ final class RowTextView: NSTextView {
             return caretLine(atEnd: true).isLast ? .selectRow : nil
         case #selector(cancelOperation(_:)), #selector(complete(_:)):
             return .cancel
+        case #selector(moveUp(_:)):
+            return caretLine().isFirst ? .focusPrevious : nil
+        case #selector(moveDown(_:)):
+            return caretLine().isLast ? .focusNext : nil
+        default:
+            return nil
+        }
+    }
+
+    private func noteCommand(for selector: Selector) -> RowCommand? {
+        switch selector {
+        case #selector(insertTab(_:)):
+            return .indent
+        case #selector(insertBacktab(_:)):
+            return .outdent
+        case #selector(deleteBackward(_:)):
+            // Out of an empty note, back to the row's text.
+            return string.isEmpty ? .mergeBackward : nil
+        case #selector(cancelOperation(_:)), #selector(complete(_:)):
+            return .toggleNote
         case #selector(moveUp(_:)):
             return caretLine().isFirst ? .focusPrevious : nil
         case #selector(moveDown(_:)):

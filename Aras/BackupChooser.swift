@@ -34,7 +34,7 @@ struct BackupChooser: View {
                 ContentUnavailableView(
                     "No Backups Yet",
                     systemImage: "clock.arrow.circlepath",
-                    description: Text("Kerja makes one when you start editing, then every hour while you work.")
+                    description: Text("Aras makes one when you start editing, then every hour while you work.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {

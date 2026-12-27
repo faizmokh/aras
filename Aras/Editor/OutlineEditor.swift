@@ -66,13 +66,15 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// Task counts under the rows drawn so far, for one version of the outline.
     private var progressCache: [UUID: (completed: Int, total: Int)] = [:]
     private var progressVersion = -1
+    /// The row whose note is open to type in. The others show one line of theirs.
+    private var openNoteID: UUID?
     /// Whole rows picked out in place of a caret. While there are any, the
     /// table has the keyboard.
     var selection: RowSelection?
     /// Every row that shows as selected.
     var highlighted: Set<UUID> = []
-    /// The rows being dragged.
-    var dragged: [UUID] = []
+    /// The rows being dragged and where they would go.
+    var drag = RowDrag()
     /// The row a Shift-click selects from: where the caret or the selection
     /// was before the click moved it.
     var shiftClickAnchor: UUID?
@@ -104,10 +106,15 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         store.focusProvider = { [weak self] in self?.currentFocus() }
         store.onRestore = { [weak self] focus in self?.didRestore(focus: focus) }
         store.commandHandler = { [weak self] command in self?.performOnFocusedRow(command) }
+        store.moveHandler = { [weak self] ids, parent in self?.move(ids, toEndOf: parent) ?? false }
         store.restoreFocus = { [weak self] focus in self?.restoreFocus(focus) }
         store.onFilterApplied = { [weak self] query in self?.filterWillApply(query) }
         store.onJump = { [weak self] id, root in self?.willJump(to: id, root: root) }
         store.onSearchEnded = { [weak self] in self?.searchEnded() }
+        store.leavePageNote = { [weak self] in
+            guard let self, let first = rows.first else { return }
+            focus(first.id, caret: 0)
+        }
         store.onDayChanged = { [weak self] in self?.dayChanged() }
 
         scrollView.documentView = tableView
@@ -180,7 +187,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         focusAfterZoom = nil
         // Coming back from Today, the caret returns to the task it was in.
         let returning = modeChanged && !showsToday ? rows.first { $0.id == lastFocusedID } : nil
-        let match = focusMatchAfterFilter ? rows.first { search.matches(store.outline[$0.id]?.text ?? "") } : nil
+        let match = focusMatchAfterFilter ? rows.first { store.outline.matches($0.id, search) } : nil
         focusMatchAfterFilter = false
         if let target = rows.first(where: { $0.id == wanted }) ?? match ?? returning ?? rows.first {
             let atStart = target.id == wanted || (match == nil && returning == nil)
@@ -217,8 +224,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             tableView.window?.makeFirstResponder(tableView)
             return
         }
-        if let focus, rowIndex(of: focus.id) != nil {
-            self.focus(focus.id, caret: focus.caret)
+        if let focus, isOnPage(focus) {
+            self.focus(focus.id, caret: focus.caret, inNote: focus.inNote)
         } else if let target = rows.first(where: { $0.id == lastFocusedID }) ?? rows.first {
             self.focus(target.id, caret: store.outline[target.id]?.text.utf16.count ?? 0)
         }
@@ -246,7 +253,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
     /// Puts the caret at the end of the first row that matches the filter.
     private func focusFirstMatch() {
-        let match = rows.first { search.matches(store.outline[$0.id]?.text ?? "") }
+        let match = rows.first { store.outline.matches($0.id, search) }
         guard let target = match ?? rows.first else { return }
         focus(target.id, caret: store.outline[target.id]?.text.utf16.count ?? 0)
     }
@@ -276,7 +283,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         reload(everyRow: true)
         if selection != nil { return }
         if let focus {
-            self.focus(focus.id, caret: focus.caret)
+            self.focus(focus.id, caret: focus.caret, inNote: focus.inNote)
         }
     }
 
@@ -284,6 +291,15 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     func performOnFocusedRow(_ command: RowCommand) {
         if selection != nil {
             performOnSelection(command)
+            return
+        }
+        if store.pageNoteCaret?() != nil {
+            // The caret is in the note of the bullet the window is zoomed into.
+            if command == .zoomOut {
+                zoomOut()
+            } else if command == .toggleNote {
+                store.leavePageNote?()
+            }
             return
         }
         guard let textView = tableView.window?.firstResponder as? RowTextView,
@@ -358,7 +374,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     @discardableResult
     private func configure(_ cell: RowCellView, node: OutlineNode, depth: Int) -> Bool {
         let meta = meta(for: node)
-        cell.isRowSelected = highlighted.contains(node.id)
+        mark(cell, id: node.id)
         if showsToday {
             // A flat list: no arrow to collapse, and the path stands in for the indent.
             let path = store.outline.breadcrumb(of: node.id)
@@ -369,7 +385,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
                 meta: meta.text,
                 metaIsUrgent: meta.isUrgent,
                 sectionTitle: sectionTitles[node.id],
-                crumb: path.isEmpty ? nil : path.joined(separator: " › ")
+                crumb: path.isEmpty ? nil : path.joined(separator: " › "),
+                isNoteOpen: node.id == openNoteID
             )
         }
         return cell.configure(
@@ -378,7 +395,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             hasChildren: store.outline.hasChildren(node.id),
             meta: meta.text,
             metaIsUrgent: meta.isUrgent,
-            search: search
+            search: search,
+            isNoteOpen: node.id == openNoteID
         )
     }
 
@@ -431,7 +449,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// Shows the outline as it is now. The table is told only which rows
     /// came and went, so it keeps the rows and heights it already has.
     /// `everyRow` is for a new root or a new search, where the list is another one.
-    func reload(focus id: UUID? = nil, caret: Int = 0, everyRow: Bool = false) {
+    func reload(focus id: UUID? = nil, caret: Int = 0, inNote: Bool = false, everyRow: Bool = false) {
         let old = rows
         sectionTitles = [:]
         if showsToday {
@@ -464,7 +482,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             applyChanges(from: old)
         }
         if let id {
-            focus(id, caret: caret)
+            focus(id, caret: caret, inNote: inNote)
         }
     }
 
@@ -553,16 +571,30 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         return rowIndex(of: id)
     }
 
-    func focus(_ id: UUID, caret: Int) {
+    /// Puts the caret in a row's text, or in its note, which opens it.
+    func focus(_ id: UUID, caret: Int, inNote: Bool = false) {
+        if inNote, id == rootID, !showsToday {
+            store.focusPageNote?(caret)
+            return
+        }
         guard let row = rowIndex(of: id) else { return }
+        if inNote, openNoteID != id {
+            openNoteID = id
+            reconfigureRowsOnScreen()
+        }
         tableView.scrollRowToVisible(row)
         guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? RowCellView else {
             return
         }
-        let textView = cell.rowTextView
+        guard let textView = inNote ? cell.noteTextView : cell.rowTextView else { return }
         tableView.window?.makeFirstResponder(textView)
         let length = (textView.string as NSString).length
         textView.setSelectedRange(NSRange(location: min(max(caret, 0), length), length: 0))
+    }
+
+    /// Whether the caret can go back to where `focus` says.
+    private func isOnPage(_ focus: EditorFocus) -> Bool {
+        rowIndex(of: focus.id) != nil || (focus.inNote && focus.id == rootID && !showsToday)
     }
 
     // MARK: Undo
@@ -571,9 +603,12 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         if let selection {
             return EditorFocus(id: selection.head, caret: 0)
         }
+        if let caret = store.pageNoteCaret?(), let rootID {
+            return EditorFocus(id: rootID, caret: caret, inNote: true)
+        }
         guard let textView = tableView.window?.firstResponder as? RowTextView,
               let id = (textView.superview as? RowCellView)?.nodeID else { return nil }
-        return EditorFocus(id: id, caret: textView.selectedRange().location)
+        return EditorFocus(id: id, caret: textView.selectedRange().location, inNote: textView.isNote)
     }
 
     /// Undo or redo replaced the outline, so redraw it and put the caret back.
@@ -586,8 +621,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             store.update(undo: .none) { $0.insert(parent: root) }
         }
         reload()
-        if let focus, rows.contains(where: { $0.id == focus.id }) {
-            self.focus(focus.id, caret: focus.caret)
+        if let focus, isOnPage(focus) {
+            self.focus(focus.id, caret: focus.caret, inNote: focus.inNote)
         } else if let first = rows.first {
             self.focus(first.id, caret: 0)
         }
@@ -661,6 +696,42 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
 
         store.update(undo: .typing(id)) { $0.setText(text, for: id) }
+        measure(cell)
+    }
+
+    func rowCell(_ cell: RowCellView, didChangeNote note: String) {
+        guard let id = cell.nodeID else { return }
+        store.update(undo: .typing(id)) { $0.setNote(note, for: id) }
+        measure(cell)
+    }
+
+    func rowCellDidClickNote(_ cell: RowCellView) {
+        guard let id = cell.nodeID else { return }
+        focus(id, caret: .max, inNote: true)
+    }
+
+    /// The note shrinks to one line again. Not while the mouse is held down: the
+    /// rows would move under it, and the click would select some of them.
+    func rowCellDidLeaveNote(_ cell: RowCellView) {
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.closeNoteIfLeft()
+            }
+        }
+    }
+
+    private func closeNoteIfLeft() {
+        guard let openNoteID else { return }
+        if let textView = tableView.window?.firstResponder as? RowTextView, textView.isNote,
+           (textView.superview as? RowCellView)?.nodeID == openNoteID {
+            return
+        }
+        self.openNoteID = nil
+        reconfigureRowsOnScreen()
+    }
+
+    /// Fits a row's height to what was just typed in it.
+    private func measure(_ cell: RowCellView) {
         let row = tableView.row(for: cell)
         if row >= 0 {
             NSAnimationContext.runAnimationGroup { context in
@@ -672,8 +743,23 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
     func rowCell(_ cell: RowCellView, perform command: RowCommand) -> Bool {
         guard let id = cell.nodeID, let index = rowIndex(of: cell) else { return false }
-        let caret = cell.rowTextView.selectedRange().location
+        let inNote = cell.noteTextView.map { $0 === tableView.window?.firstResponder } ?? false
+        let caret = (inNote ? cell.noteTextView : cell.rowTextView)?.selectedRange().location ?? 0
         let root = rootID
+
+        if inNote {
+            switch command {
+            case .toggleNote, .mergeBackward, .focusPrevious:
+                focus(id, caret: .max)
+                return true
+            case .focusNext:
+                guard index < rows.count - 1 else { return false }
+                focus(rows[index + 1].id, caret: 0)
+                return true
+            default:
+                break
+            }
+        }
 
         if showsToday {
             switch command {
@@ -716,12 +802,12 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
         case .indent:
             if store.update({ $0.indent(id) }) {
-                reload(focus: id, caret: caret)
+                reload(focus: id, caret: caret, inNote: inNote)
             }
 
         case .outdent:
             if store.update({ $0.outdent(id, root: root) }) {
-                reload(focus: id, caret: caret)
+                reload(focus: id, caret: caret, inNote: inNote)
             }
 
         case .mergeBackward:
@@ -736,6 +822,11 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             }
 
         case .focusPrevious:
+            if index == 0, let root, !showsToday {
+                // Above the first row is the note of the bullet they are all under.
+                focus(root, caret: .max, inNote: true)
+                return true
+            }
             guard index > 0 else { return false }
             let previous = rows[index - 1].id
             focus(previous, caret: store.outline[previous]?.text.utf16.count ?? 0)
@@ -746,21 +837,27 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
         case .moveUp:
             if store.update({ $0.moveUp(id) }) {
-                reload(focus: id, caret: caret)
+                reload(focus: id, caret: caret, inNote: inNote)
             }
 
         case .moveDown:
             if store.update({ $0.moveDown(id) }) {
-                reload(focus: id, caret: caret)
+                reload(focus: id, caret: caret, inNote: inNote)
             }
 
         case .toggleCompleted:
             store.update { $0.toggleCompleted(id) }
-            reload(focus: id, caret: caret)
+            reload(focus: id, caret: caret, inNote: inNote)
+
+        case .toggleNote:
+            focus(id, caret: .max, inNote: true)
 
         case .cancel:
             guard store.isSearching else { return false }
             store.endSearch()
+
+        case .moveTo:
+            store.chooseDestination(for: [id])
 
         case .selectRow:
             select(RowSelection(id))
@@ -772,15 +869,13 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             guard let node = store.outline[id], store.outline.hasChildren(id),
                   node.isCollapsed != (command == .collapse) else { return true }
             store.update { $0.toggleCollapsed(id) }
-            reload(focus: id, caret: caret)
+            reload(focus: id, caret: caret, inNote: inNote)
 
         case .zoomIn:
             store.zoomRootID = id
 
         case .zoomOut:
-            guard let root else { return true }
-            focusAfterZoom = root
-            store.zoomRootID = store.outline[root]?.parentID
+            zoomOut()
 
         case .deleteRow:
             // The caret goes to the row above, or to the one that moves up.
@@ -799,6 +894,12 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             }
         }
         return true
+    }
+
+    private func zoomOut() {
+        guard let root = rootID else { return }
+        focusAfterZoom = root
+        store.zoomRootID = store.outline[root]?.parentID
     }
 
     func rowCell(_ cell: RowCellView, pasteMultiline text: String) -> Bool {

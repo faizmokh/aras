@@ -21,6 +21,11 @@ struct ContentView: View {
                 query: store.searchQuery,
                 showsToday: store.isShowingToday
             )
+            .overlay(alignment: .bottom) {
+                if let notice = store.moveNotice {
+                    MoveNoticeView(store: store, notice: notice)
+                }
+            }
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -40,6 +45,7 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { store.closePalette() }
                     CommandPalette(store: store)
+                        .id(store.paletteOpenings)
                         .padding(.top, 44)
                         .padding(.horizontal, 24)
                         .padding(.bottom, 24)
@@ -58,6 +64,37 @@ struct ContentView: View {
     }
 }
 
+/// Where rows were just sent, with a button to bring them back. It goes away
+/// by itself, or as soon as the outline changes.
+private struct MoveNoticeView: View {
+    let store: OutlineStore
+    let notice: MoveNotice
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(notice.text)
+                .lineLimit(1)
+            Button("Undo") { store.undoManager.undo() }
+                .controlSize(.small)
+        }
+        .font(.system(size: 13))
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
+        .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
+        .padding(16)
+        .task(id: notice.id) {
+            AccessibilityNotification.Announcement(notice.text).post()
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled {
+                store.dismissMoveNotice()
+            }
+        }
+    }
+}
+
 /// Warnings about reading or saving the outline file, shown above the outline.
 private struct StorageWarnings: View {
     let store: OutlineStore
@@ -65,24 +102,24 @@ private struct StorageWarnings: View {
     var body: some View {
         if let problem = store.loadProblem {
             if let backup = problem.backupURL {
-                banner("Kerja could not read your outline, so it started a new one. The old file was kept as \(backup.lastPathComponent).") {
+                banner("Aras could not read your outline, so it started a new one. The old file was kept as \(backup.lastPathComponent).") {
                     Button("Restore from Backup…") { store.chooseBackup() }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
                     Button("Dismiss") { store.dismissLoadProblem() }
                 }
             } else {
-                banner("Kerja could not read your outline. Changes will not be saved, so the existing file is not replaced.") {
+                banner("Aras could not read your outline. Changes will not be saved, so the existing file is not replaced.") {
                     Button("Show in Finder") { NSWorkspace.shared.open(store.storageFolderURL) }
                 }
             }
         }
         if let error = store.backupError {
-            banner("Your outline is saved, but Kerja could not make a backup of it. \(error)") {
+            banner("Your outline is saved, but Aras could not make a backup of it. \(error)") {
                 Button("Dismiss") { store.dismissBackupError() }
             }
         }
         if let error = store.saveError {
-            banner("Kerja could not save your outline. \(error)") {
+            banner("Aras could not save your outline. \(error)") {
                 Button("Try Again") { store.saveNow() }
             }
         }
@@ -226,6 +263,9 @@ private struct ZoomHeader: View {
                     .font(.system(size: 26, weight: .semibold))
                     .tracking(-0.4)
                     .lineLimit(2)
+
+                PageNote(store: store, id: rootID, note: root.note)
+                    .padding(.top, 4)
             }
             // Lines up with the bullets of the top-level rows below.
             .padding(.horizontal, 35)

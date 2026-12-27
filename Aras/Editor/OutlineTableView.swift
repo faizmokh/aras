@@ -2,10 +2,10 @@ import AppKit
 
 extension NSPasteboard.PasteboardType {
     /// Whole rows with everything in them, as `OutlineFile` writes them.
-    static let outlineRows = NSPasteboard.PasteboardType("com.faizmokh.kerja.rows")
+    static let outlineRows = NSPasteboard.PasteboardType("com.faizmokh.aras.rows")
     /// Marks a drag of rows inside the outline. Text views do not take it, so
     /// rows are dropped between rows and never into their text.
-    static let outlineRowDrag = NSPasteboard.PasteboardType("com.faizmokh.kerja.row-drag")
+    static let outlineRowDrag = NSPasteboard.PasteboardType("com.faizmokh.aras.row-drag")
 }
 
 /// What the table hands on while whole rows are selected and it has the keyboard.
@@ -14,6 +14,8 @@ protocol OutlineTableViewHandling: AnyObject {
     var hasRowSelection: Bool { get }
     var canPasteRows: Bool { get }
     func perform(_ command: RowSelectionCommand)
+    /// Dragged rows are no longer over the table.
+    func dragExited()
     func dragEnded()
 }
 
@@ -117,8 +119,12 @@ final class OutlineTableView: NSTableView {
 
     // MARK: Dragging rows
 
-    func showDropLine(from x: CGFloat, to end: CGFloat, y: CGFloat) {
-        dropLine.frame = NSRect(x: x - 3, y: y - 3, width: max(end - x + 3, 12), height: 6)
+    func showDropLine(from x: CGFloat, to end: CGFloat, y: CGFloat, label: String) {
+        dropLine.label = label
+        // At the very top or bottom the label has to stay inside the table.
+        let top = min(max(y - DropLineView.height / 2, 0), max(bounds.height - DropLineView.height, 0))
+        dropLine.lineY = min(max(y - top, 3), DropLineView.height - 3)
+        dropLine.frame = NSRect(x: x - 3, y: top, width: max(end - x + 3, 80), height: DropLineView.height)
         if dropLine.superview == nil {
             addSubview(dropLine)
         }
@@ -130,7 +136,7 @@ final class OutlineTableView: NSTableView {
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
         super.draggingExited(sender)
-        hideDropLine()
+        handler?.dragExited()
     }
 
     override func draggingSession(
@@ -146,17 +152,42 @@ final class OutlineTableView: NSTableView {
         operation: NSDragOperation
     ) {
         super.draggingSession(session, endedAt: screenPoint, operation: operation)
-        hideDropLine()
         handler?.dragEnded()
     }
 }
 
-/// A line with a dot at its start, at the level the rows would have.
+/// A line with a dot at its start, at the level the rows would have, and at
+/// its end the name of the row they would go under.
 private final class DropLineView: NSView {
+    static let height: CGFloat = 20
+
+    var label = "" { didSet { if label != oldValue { needsDisplay = true } } }
+    var lineY: CGFloat = 10 { didSet { if lineY != oldValue { needsDisplay = true } } }
+
+    override var isFlipped: Bool { true }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let text = NSAttributedString(string: label, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: paragraph,
+        ])
+        let side = text.size()
+        let width = min(ceil(side.width) + 14, min(220, bounds.width - 24))
+        let tag = NSRect(x: bounds.width - width, y: 1, width: width, height: bounds.height - 2)
+
         NSColor.controlAccentColor.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 0, y: 0, width: 6, height: 6)).fill()
-        NSRect(x: 5, y: 2, width: bounds.width - 5, height: 2).fill()
+        NSBezierPath(ovalIn: NSRect(x: 0, y: lineY - 3, width: 6, height: 6)).fill()
+        NSRect(x: 5, y: lineY - 1, width: tag.minX - 4, height: 2).fill()
+        NSBezierPath(roundedRect: tag, xRadius: 5, yRadius: 5).fill()
+        text.draw(in: NSRect(x: tag.minX + 7, y: tag.midY - side.height / 2, width: width - 14, height: side.height))
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -167,6 +198,20 @@ private final class DropLineView: NSView {
 /// A row's bullet or checkbox. A click does its action, and a drag moves the row.
 final class BulletButton: NSButton {
     var onDrag: ((NSEvent) -> Void)?
+    /// Whether a drag moves the row now. The pointer is an open hand if so.
+    var isDraggable = false {
+        didSet {
+            if isDraggable != oldValue {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+
+    override func resetCursorRects() {
+        if isDraggable {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled, let window else { return }

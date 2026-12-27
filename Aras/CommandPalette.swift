@@ -38,6 +38,7 @@ struct PaletteCommand {
             ]
         }
         commands += [
+            row("Move to…", "arrow.turn.down.right", "⇧⌘M", .moveTo),
             row("Zoom In", "arrow.down.right.and.arrow.up.left", "⌘]", .zoomIn),
             row("Zoom Out", "arrow.up.left.and.arrow.down.right", "⌘[", .zoomOut),
             row("Delete Row", "trash", "⇧⌘⌫", .deleteRow),
@@ -61,6 +62,7 @@ struct PaletteCommand {
 private struct PaletteItem: Identifiable {
     enum Section: String {
         case top = ""
+        case recent = "Recent destinations"
         case rows = "Rows"
         case commands = "Commands"
         case tags = "Tags"
@@ -71,6 +73,8 @@ private struct PaletteItem: Identifiable {
         case row(UUID)
         case tag(String)
         case command(PaletteCommand)
+        /// The new parent of the rows being moved, or `nil` for the top level.
+        case destination(UUID?)
     }
 
     let id: String
@@ -87,6 +91,9 @@ private struct PaletteItem: Identifiable {
     /// What the palette lists for what is typed. `>` lists only commands and
     /// `#` only tags. Anything else looks in rows, commands and tags.
     static func items(for store: OutlineStore) -> [PaletteItem] {
+        if !store.movingIDs.isEmpty {
+            return destinations(store)
+        }
         let query = store.paletteQuery.trimmingCharacters(in: .whitespaces)
         if query.hasPrefix(">") {
             return commands(store, matching: String(query.dropFirst()))
@@ -126,12 +133,63 @@ private struct PaletteItem: Identifiable {
                     section: .rows,
                     symbol: "smallcircle.filled.circle",
                     title: display(node, marking: search),
-                    detail: path.joined(separator: " › "),
+                    detail: noteMatch(node, search) ?? path.joined(separator: " › "),
                     action: .row(id)
                 )
             )
         }
         return items + commands(store, matching: query) + tags(store, matching: query, limit: tagLimit)
+    }
+
+    /// Where the rows being moved can go. Before anything is typed that is the
+    /// last few places used, or the top rows if there are none yet.
+    private static func destinations(_ store: OutlineStore) -> [PaletteItem] {
+        let outline = store.outline
+        let query = store.paletteQuery.trimmingCharacters(in: .whitespaces)
+        let search = OutlineSearch(query)
+        var section = Section.rows
+        var found: [UUID]
+        if query.isEmpty {
+            found = store.recentDestinations
+            section = .recent
+            if found.isEmpty {
+                section = .rows
+                found = outline.children(of: nil).map(\.id)
+                    .filter { outline.canMove(store.movingIDs, under: $0) }
+                found = Array(found.prefix(rowLimit))
+            }
+        } else {
+            found = outline.destinations(for: store.movingIDs, matching: search, limit: rowLimit)
+        }
+
+        var items: [PaletteItem] = []
+        let topLevel = "Top level"
+        let words = query.split(whereSeparator: \.isWhitespace)
+        if outline.canMove(store.movingIDs, under: nil), words.allSatisfy({ topLevel.localizedStandardContains($0) }) {
+            items.append(
+                PaletteItem(
+                    id: "top-level",
+                    section: .top,
+                    symbol: "house",
+                    title: AttributedString(topLevel),
+                    action: .destination(nil)
+                )
+            )
+        }
+        let rows = found.compactMap { id -> PaletteItem? in
+            guard let node = outline[id] else { return nil }
+            let path = outline.ancestors(of: id).suffix(2).map { String(display($0).characters) }
+            return PaletteItem(
+                id: "destination-\(id)",
+                section: section,
+                symbol: "smallcircle.filled.circle",
+                title: display(node, marking: search),
+                detail: path.joined(separator: " › "),
+                action: .destination(id)
+            )
+        }
+        // Return alone repeats the last destination.
+        return query.isEmpty ? rows + items : items + rows
     }
 
     /// A row's text as one plain line: line breaks become spaces and the
@@ -165,6 +223,13 @@ private struct PaletteItem: Identifiable {
             }
         }
         return line
+    }
+
+    /// The part of a row's note that `search` found, if its text alone does
+    /// not say why the row is listed.
+    private static func noteMatch(_ node: OutlineNode, _ search: OutlineSearch) -> String? {
+        guard node.hasNote, !node.text.isEmpty, !search.matches(node.text) else { return nil }
+        return InlineMarkdown.plainText(search.preview(of: node.note))
     }
 
     private static func commands(_ store: OutlineStore, matching text: String) -> [PaletteItem] {
@@ -208,6 +273,8 @@ struct CommandPalette: View {
     @FocusState private var isFocused: Bool
     @State private var selection = 0
 
+    private var isMoving: Bool { !store.movingIDs.isEmpty }
+
     private static let rowHeight: CGFloat = 30
     private static let headerHeight: CGFloat = 24
     private static let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -244,9 +311,19 @@ struct CommandPalette: View {
 
     private func field(_ items: [PaletteItem]) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("Search rows, tags and commands", text: $store.paletteQuery)
+            if isMoving {
+                Text(store.movingIDs.count == 1 ? "Move 1 row to" : "Move \(store.movingIDs.count) rows to")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+            }
+            TextField(isMoving ? "Search destinations" : "Search rows, tags and commands", text: $store.paletteQuery)
                 .textFieldStyle(.plain)
                 .focused($isFocused)
                 .onSubmit {
@@ -350,11 +427,16 @@ struct CommandPalette: View {
     private var footer: some View {
         HStack(spacing: 14) {
             Text("↑↓ Navigate")
-            Text("↩ Open")
-            Text("⌘↩ Filter")
-            Spacer()
-            Text("> Commands")
-            Text("# Tags")
+            if isMoving {
+                Text("↩ Move here")
+                Spacer()
+            } else {
+                Text("↩ Open")
+                Text("⌘↩ Filter")
+                Spacer()
+                Text("> Commands")
+                Text("# Tags")
+            }
         }
         .font(.system(size: 11))
         .foregroundStyle(.tertiary)
@@ -370,6 +452,8 @@ struct CommandPalette: View {
             store.applyFilter("#" + name)
         case .row(let id):
             store.jump(to: id)
+        case .destination(let id):
+            store.moveChosenRows(to: id, title: String(item.title.characters))
         case .command(let command):
             // The caret goes back to its row first, since most commands act
             // on that row.

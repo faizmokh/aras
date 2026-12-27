@@ -2,11 +2,11 @@ import OutlineCore
 import SwiftUI
 
 @main
-struct KerjaApp: App {
+struct ArasApp: App {
     @State private var store = OutlineStore()
 
     var body: some Scene {
-        Window("Kerja", id: "main") {
+        Window("Aras", id: "main") {
             ContentView(store: store)
         }
         .commands {
@@ -48,9 +48,15 @@ private struct OutlineCommands: Commands {
             Divider()
         }
 
+        CommandGroup(replacing: .help) {
+            Button("Aras Guide") { store.showGuide() }
+        }
+
         CommandMenu("Outline") {
             Button("Complete") { store.perform(.toggleCompleted) }
                 .keyboardShortcut(.return, modifiers: .command)
+            Button("Note") { store.perform(.toggleNote) }
+                .keyboardShortcut(.return, modifiers: .shift)
 
             Divider()
 
@@ -64,6 +70,8 @@ private struct OutlineCommands: Commands {
             Button("Move Down") { store.perform(.moveDown) }
                 .disabled(store.isShowingToday)
                 .keyboardShortcut(.downArrow, modifiers: [.command, .shift])
+            Button("Move to…") { store.perform(.moveTo) }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
 
             Divider()
 

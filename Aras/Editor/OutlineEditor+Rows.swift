@@ -1,7 +1,7 @@
 import AppKit
 import OutlineCore
 
-/// Whole rows: selecting them, editing several at once, the clipboard and dragging.
+/// Whole rows: selecting them, editing several at once, and the clipboard.
 extension OutlineEditorController: OutlineTableViewHandling {
     var hasRowSelection: Bool { selection != nil }
 
@@ -19,7 +19,7 @@ extension OutlineEditorController: OutlineTableViewHandling {
         scrollToHead()
     }
 
-    private func scrollToHead() {
+    func scrollToHead() {
         if let head = selection?.head, let row = rowIndex(of: head) {
             tableView.scrollRowToVisible(row)
         }
@@ -29,7 +29,7 @@ extension OutlineEditorController: OutlineTableViewHandling {
         guard wanted != selection else { return }
         selection = wanted
         updateHighlight()
-        showHighlight()
+        markRows()
     }
 
     /// Works out which rows are selected, those under a selected row included.
@@ -55,15 +55,23 @@ extension OutlineEditorController: OutlineTableViewHandling {
         }
     }
 
-    private func showHighlight() {
+    /// Shows on each row whether it is selected, on the move, or where a drop goes.
+    func markRows() {
         tableView.enumerateAvailableRowViews { rowView, row in
             guard rows.indices.contains(row), let cell = rowView.view(atColumn: 0) as? RowCellView else { return }
-            cell.isRowSelected = highlighted.contains(rows[row].id)
+            mark(cell, id: rows[row].id)
         }
     }
 
+    func mark(_ cell: RowCellView, id: UUID) {
+        cell.isRowSelected = highlighted.contains(id)
+        cell.isBeingDragged = drag.all.contains(id)
+        cell.isDropParent = drag.parent == id
+        cell.isDraggable = canDragRows
+    }
+
     /// The selected rows that are not under another selected row, in list order.
-    private var selectedRoots: [UUID] {
+    var selectedRoots: [UUID] {
         guard let range = selection?.range(in: rows) else { return [] }
         return store.outline.topmost(of: rows[range].map(\.id))
     }
@@ -154,6 +162,12 @@ extension OutlineEditorController: OutlineTableViewHandling {
         case .deleteRow:
             deleteSelection(copyingFirst: false)
             return
+        case .moveTo:
+            store.chooseDestination(for: roots)
+            return
+        case .toggleNote:
+            focus(selection.head, caret: .max, inNote: true)
+            return
         case .zoomIn, .zoomOut:
             // These are about one row, the one the selection reaches.
             focus(selection.head, caret: 0)
@@ -165,6 +179,35 @@ extension OutlineEditorController: OutlineTableViewHandling {
         }
         reload()
         scrollToHead()
+    }
+
+    /// Sends rows to the end of another parent's children. The view stays put
+    /// and the caret goes to the next row, ready to send that one off too.
+    func move(_ ids: [UUID], toEndOf parent: UUID?) -> Bool {
+        let moving = Set(ids)
+        func stays(_ row: Outline.Row) -> Bool {
+            !moving.contains(row.id) && !store.outline.hasAncestor(of: row.id, in: moving)
+        }
+        var next = ids.first
+        // Today goes on listing the rows, so there the caret stays with them.
+        if !showsToday, let last = rows.lastIndex(where: { !stays($0) }) {
+            next = (rows[last...].first(where: stays) ?? rows[..<last].last(where: stays))?.id
+        }
+        let root = rootID
+        let moved = store.update { outline -> Bool in
+            guard outline.move(ids, toEndOf: parent) else { return false }
+            if outline.children(of: root).isEmpty {
+                outline.insert(parent: root)
+            }
+            return true
+        }
+        guard moved else { return false }
+        setSelection(nil)
+        reload()
+        if let target = rows.first(where: { $0.id == next }) ?? rows.first {
+            focus(target.id, caret: .max)
+        }
+        return true
     }
 
     private func deleteSelection(copyingFirst: Bool) {
@@ -215,7 +258,7 @@ extension OutlineEditorController: OutlineTableViewHandling {
         guard !roots.isEmpty else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        // Text for other apps, and the rows themselves for Kerja, so due dates
+        // Text for other apps, and the rows themselves for Aras, so due dates
         // and notes come along.
         pasteboard.setString(store.outline.markdown(of: roots), forType: .string)
         if let data = try? JSONEncoder().encode(store.outline.subtrees(of: roots)) {
@@ -308,109 +351,5 @@ extension OutlineEditorController: OutlineTableViewHandling {
         guard selection != nil else { return }
         cell.rowTextView.setSelectedRange(NSRange(location: 0, length: 0))
         tableView.window?.makeFirstResponder(tableView)
-    }
-
-    // MARK: Dragging rows
-
-    /// Starts dragging a row by its bullet, or all the selected rows if it is one of them.
-    func rowCell(_ cell: RowCellView, beginDragWith event: NSEvent) {
-        // The places between rows are clear only when every row is listed.
-        guard !showsToday, search.isEmpty, let id = cell.nodeID else { return }
-        dragged = highlighted.contains(id) ? selectedRoots : [id]
-        guard let (image, frame) = dragImage() else { return }
-        let item = NSPasteboardItem()
-        item.setString("", forType: .outlineRowDrag)
-        let dragging = NSDraggingItem(pasteboardWriter: item)
-        dragging.setDraggingFrame(frame, contents: image)
-        tableView.beginDraggingSession(with: [dragging], event: event, source: tableView)
-    }
-
-    /// A picture of the dragged rows that are on screen, the first few of them.
-    private func dragImage() -> (NSImage, NSRect)? {
-        var parts: [(NSBitmapImageRep, NSRect)] = []
-        let onScreen = tableView.rows(in: tableView.visibleRect)
-        guard let range = Range(onScreen) else { return nil }
-        let moving = Set(dragged)
-        for row in range where rows.indices.contains(row) && parts.count < 8 {
-            let id = rows[row].id
-            guard moving.contains(id) || store.outline.hasAncestor(of: id, in: moving),
-                  let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false),
-                  let bitmap = cell.bitmapImageRepForCachingDisplay(in: cell.bounds) else { continue }
-            cell.cacheDisplay(in: cell.bounds, to: bitmap)
-            parts.append((bitmap, cell.convert(cell.bounds, to: tableView)))
-        }
-        guard let first = parts.first else { return nil }
-        let frame = parts.dropFirst().reduce(first.1) { $0.union($1.1) }
-        let image = NSImage(size: frame.size, flipped: true) { _ in
-            for (bitmap, rect) in parts {
-                bitmap.draw(
-                    in: rect.offsetBy(dx: -frame.minX, dy: -frame.minY),
-                    from: .zero, operation: .sourceOver, fraction: 0.8, respectFlipped: true, hints: nil
-                )
-            }
-            return true
-        }
-        return (image, frame)
-    }
-
-    private func dropTarget(for info: any NSDraggingInfo) -> (target: Outline.DropTarget, gap: Int)? {
-        guard !dragged.isEmpty, info.draggingSource as? NSTableView === tableView,
-              !showsToday, search.isEmpty else { return nil }
-        let point = tableView.convert(info.draggingLocation, from: nil)
-        var gap = tableView.row(at: NSPoint(x: 1, y: point.y))
-        if gap < 0 {
-            gap = point.y < 0 ? 0 : rows.count
-        } else if point.y > tableView.rect(ofRow: gap).midY {
-            gap += 1
-        }
-        let depth = RowCellView.depth(atX: point.x, width: tableView.bounds.width)
-        return (
-            store.outline.dropTarget(gap: gap, depth: depth, moving: dragged, in: rows, root: rootID),
-            gap
-        )
-    }
-
-    func tableView(
-        _ tableView: NSTableView,
-        validateDrop info: any NSDraggingInfo,
-        proposedRow row: Int,
-        proposedDropOperation dropOperation: NSTableView.DropOperation
-    ) -> NSDragOperation {
-        guard let (target, gap) = dropTarget(for: info) else {
-            self.tableView.hideDropLine()
-            return []
-        }
-        let width = tableView.bounds.width
-        let y = gap < rows.count ? tableView.rect(ofRow: gap).minY : tableView.rect(ofRow: rows.count - 1).maxY
-        self.tableView.showDropLine(
-            from: RowCellView.bulletCenter(depth: target.depth, width: width),
-            to: width - RowCellView.columnInset(width: width) - 16,
-            y: max(y, 3)
-        )
-        return .move
-    }
-
-    func tableView(
-        _ tableView: NSTableView,
-        acceptDrop info: any NSDraggingInfo,
-        row: Int,
-        dropOperation: NSTableView.DropOperation
-    ) -> Bool {
-        self.tableView.hideDropLine()
-        guard let (target, _) = dropTarget(for: info) else { return false }
-        let ids = dragged
-        guard store.update({ $0.move(ids, to: target) }) else { return false }
-        if selection != nil, highlighted.contains(ids[0]) {
-            reload()
-            self.tableView.window?.makeFirstResponder(self.tableView)
-            scrollToHead()
-        } else {
-            reload(focus: ids[0], caret: .max)
-        }
-        return true
-    }
-
-    func dragEnded() {
-        dragged = []
     }
 }

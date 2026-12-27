@@ -21,7 +21,7 @@ extension OutlineStore {
 
     /// A file name made from the title of the current view.
     var exportName: String {
-        guard let root = exportRoot else { return "Kerja" }
+        guard let root = exportRoot else { return "Aras" }
         let plain = root.text.filter { !"*`~".contains($0) }
         let name = String(plain.map { "/:\\".contains($0) || $0.isNewline ? "-" : $0 }.prefix(60))
             .trimmingCharacters(in: CharacterSet(charactersIn: " ._#"))
@@ -40,7 +40,7 @@ extension OutlineStore {
         do {
             try exportData(as: format).write(to: url, options: .atomic)
         } catch {
-            Self.warn("Kerja could not export your outline.", error.localizedDescription)
+            Self.warn("Aras could not export your outline.", error.localizedDescription)
         }
     }
 
@@ -57,7 +57,7 @@ extension OutlineStore {
         let problems = importFiles(panel.urls)
         if !problems.isEmpty {
             Self.warn(
-                problems.count == 1 ? "Kerja could not import a file." : "Kerja could not import \(problems.count) files.",
+                problems.count == 1 ? "Aras could not import a file." : "Aras could not import \(problems.count) files.",
                 problems.joined(separator: "\n")
             )
         }
@@ -78,7 +78,7 @@ extension OutlineStore {
             } catch OutlineExchange.Problem.empty {
                 problems.append("“\(url.lastPathComponent)” has nothing in it to import.")
             } catch OutlineExchange.Problem.unreadable {
-                problems.append("“\(url.lastPathComponent)” is not a file Kerja can read.")
+                problems.append("“\(url.lastPathComponent)” is not a file Aras can read.")
             } catch {
                 problems.append("“\(url.lastPathComponent)”: \(error.localizedDescription)")
             }

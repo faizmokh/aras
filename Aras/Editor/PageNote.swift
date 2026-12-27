@@ -1,0 +1,170 @@
+import AppKit
+import OutlineCore
+import SwiftUI
+
+/// The whole note of the bullet the window is zoomed into, under its title.
+/// It grows with its text up to a share of the window, and scrolls from there
+/// on, so the rows below always keep some room.
+struct PageNote: NSViewRepresentable {
+    let store: OutlineStore
+    let id: UUID
+    let note: String
+
+    private static let largestShare: CGFloat = 0.45
+
+    func makeCoordinator() -> PageNoteController {
+        PageNoteController(store: store)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        context.coordinator.scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.show(note, of: id)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 570, height: 0)).width
+        guard width > 0, width.isFinite else { return nil }
+        let window = nsView.window?.contentView?.bounds.height ?? 500
+        let height = context.coordinator.height(forWidth: width)
+        return CGSize(width: width, height: min(height, max(60, floor(window * Self.largestShare))))
+    }
+}
+
+@MainActor
+final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHandling {
+    let scrollView = NSScrollView()
+    let textView = RowTextView.makeNote(font: RowStyle.font)
+    private let store: OutlineStore
+    private let placeholder = NSTextField(labelWithString: "Add a note")
+    private var id: UUID?
+
+    init(store: OutlineStore) {
+        self.store = store
+        super.init()
+
+        textView.translatesAutoresizingMaskIntoConstraints = true
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        textView.delegate = self
+        textView.keyHandler = self
+        textView.outlineUndoManager = store.undoManager
+
+        placeholder.font = RowStyle.font
+        placeholder.textColor = .placeholderTextColor
+        placeholder.setAccessibilityElement(false)
+        placeholder.sizeToFit()
+        // A label's text starts 2 points in from its edge.
+        placeholder.setFrameOrigin(NSPoint(x: -2, y: 0))
+        textView.addSubview(placeholder)
+
+        scrollView.documentView = textView
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+
+        store.focusPageNote = { [weak self] caret in
+            // After undo the note is only up to date once SwiftUI has been by.
+            DispatchQueue.main.async { self?.focus(caret: caret) }
+        }
+        store.pageNoteCaret = { [weak self] in
+            guard let self, let window = textView.window, window.firstResponder === textView else { return nil }
+            return textView.selectedRange().location
+        }
+    }
+
+    func show(_ note: String, of id: UUID) {
+        let isOther = id != self.id
+        self.id = id
+        if textView.string != note {
+            let caret = textView.selectedRange().location
+            textView.string = note
+            textView.setSelectedRange(NSRange(location: isOther ? 0 : min(caret, note.utf16.count), length: 0))
+            restyle()
+        }
+        if isOther {
+            textView.scroll(.zero)
+        }
+        placeholder.isHidden = !note.isEmpty
+    }
+
+    func height(forWidth width: CGFloat) -> CGFloat {
+        if textView.frame.width != width {
+            textView.setFrameSize(NSSize(width: width, height: textView.frame.height))
+        }
+        // SwiftUI also asks about widths it does not go on to use, so the text
+        // goes back to the width it is shown at.
+        defer {
+            let shown = scrollView.contentSize.width
+            if shown > 0, textView.frame.width != shown {
+                textView.setFrameSize(NSSize(width: shown, height: textView.frame.height))
+            }
+        }
+        return textView.intrinsicContentSize.height
+    }
+
+    private func focus(caret: Int) {
+        textView.window?.makeFirstResponder(textView)
+        let length = (textView.string as NSString).length
+        textView.setSelectedRange(NSRange(location: min(max(caret, 0), length), length: 0))
+        textView.scrollRangeToVisible(textView.selectedRange())
+    }
+
+    private func restyle() {
+        guard let storage = textView.textStorage else { return }
+        RowStyle.applyNote(to: storage, font: RowStyle.font)
+        textView.typingAttributes = [.font: RowStyle.font, .foregroundColor: NSColor.labelColor]
+    }
+
+    // MARK: NSTextViewDelegate
+
+    func textDidChange(_ notification: Notification) {
+        guard let id else { return }
+        restyle()
+        let note = textView.string
+        placeholder.isHidden = !note.isEmpty
+        store.update(undo: .typing(id)) { $0.setNote(note, for: id) }
+    }
+
+    // MARK: RowTextViewKeyHandling
+
+    func rowTextView(_ view: RowTextView, handle command: RowCommand) -> Bool {
+        switch command {
+        case .toggleNote, .focusNext:
+            store.leavePageNote?()
+            return true
+        case .zoomOut:
+            store.perform(.zoomOut)
+            return true
+        case .indent, .outdent, .mergeBackward:
+            // About a row in the list, and this one is not in it.
+            return true
+        default:
+            return false
+        }
+    }
+
+    func rowTextViewDidFocus(_ view: RowTextView) {
+        store.breakTypingRun()
+    }
+
+    func rowTextViewDidBlur(_ view: RowTextView) {}
+
+    func rowTextView(_ view: RowTextView, didClickTag name: String) {
+        store.toggleTagSearch(name)
+    }
+
+    func rowTextViewTagNames(_ view: RowTextView) -> [String] {
+        store.tagCounts(root: nil).map(\.name)
+    }
+
+    // Whole rows are not pasted into or selected from a note.
+    func rowTextView(_ view: RowTextView, pasteMultiline text: String) -> Bool { false }
+    func rowTextView(_ view: RowTextView, pasteRowsFrom pasteboard: NSPasteboard) -> Bool { false }
+    func rowTextViewExtendSelection(_ view: RowTextView) -> Bool { false }
+    func rowTextView(_ view: RowTextView, dragSelectingTo point: NSPoint) {}
+    func rowTextViewDidEndDragSelecting(_ view: RowTextView) {}
+}

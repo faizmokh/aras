@@ -8,6 +8,9 @@ enum RowStyle {
     /// Rows that group others are set a weight heavier, so depth reads at a glance.
     static let headingFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
     static let metaFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    /// For a note under its row. On the zoomed page a note is as large as the rows.
+    static let noteFont = NSFont.systemFont(ofSize: 12.5)
+    static let noteLineHeight = ceil(noteFont.ascender - noteFont.descender + noteFont.leading)
     static let lineHeight = ceil(font.ascender - font.descender + font.leading)
     /// A one-line row is this tall, which sets the rhythm of the whole outline.
     static let rowHeight: CGFloat = 26
@@ -36,14 +39,31 @@ enum RowStyle {
         let whole = NSRange(location: 0, length: storage.length)
         storage.beginEditing()
         storage.setAttributes(baseAttributes(isCompleted: isCompleted, isHeading: isHeading), range: whole)
+        applyMarkdown(to: storage, color: isCompleted ? .secondaryLabelColor : .labelColor, highlights: highlights)
+        storage.endEditing()
+    }
 
+    /// Styles a note, which has the same Markdown and tags as a row.
+    static func applyNote(
+        to text: NSMutableAttributedString,
+        font: NSFont = noteFont,
+        color: NSColor = .labelColor,
+        highlights: [NSRange] = []
+    ) {
+        text.beginEditing()
+        text.setAttributes([.font: font, .foregroundColor: color], range: NSRange(location: 0, length: text.length))
+        applyMarkdown(to: text, color: color, highlights: highlights)
+        text.endEditing()
+    }
+
+    private static func applyMarkdown(
+        to storage: NSMutableAttributedString,
+        color: NSColor,
+        highlights: [NSRange]
+    ) {
         for span in InlineMarkdown.spans(in: storage.string) {
             storage.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: span.range)
-            storage.addAttribute(
-                .foregroundColor,
-                value: isCompleted ? NSColor.secondaryLabelColor : NSColor.labelColor,
-                range: span.content
-            )
+            storage.addAttribute(.foregroundColor, value: color, range: span.content)
 
             switch span.style {
             case .bold:
@@ -51,7 +71,8 @@ enum RowStyle {
             case .italic:
                 addTrait(.italicFontMask, to: storage, in: span.content)
             case .code:
-                let codeFont = NSFont.monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
+                let size = (storage.attribute(.font, at: span.content.location, effectiveRange: nil) as? NSFont ?? font).pointSize
+                let codeFont = NSFont.monospacedSystemFont(ofSize: size - 1, weight: .regular)
                 storage.addAttribute(.font, value: codeFont, range: span.content)
             case .strikethrough:
                 storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: span.content)
@@ -67,11 +88,10 @@ enum RowStyle {
         for range in highlights where NSMaxRange(range) <= storage.length {
             storage.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.4), range: range)
         }
-        storage.endEditing()
     }
 
     /// Adds a trait on top of whatever font is there, so bold and italic combine.
-    private static func addTrait(_ trait: NSFontTraitMask, to storage: NSTextStorage, in range: NSRange) {
+    private static func addTrait(_ trait: NSFontTraitMask, to storage: NSMutableAttributedString, in range: NSRange) {
         var changes: [(NSFont, NSRange)] = []
         storage.enumerateAttribute(.font, in: range) { value, subrange, _ in
             let current = value as? NSFont ?? font
