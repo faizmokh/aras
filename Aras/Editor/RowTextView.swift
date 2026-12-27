@@ -43,6 +43,10 @@ protocol RowTextViewKeyHandling: AnyObject {
     func rowTextViewDidEndDragSelecting(_ view: RowTextView)
     func rowTextViewDidFocus(_ view: RowTextView)
     func rowTextViewDidBlur(_ view: RowTextView)
+    /// What was typed so far and what comes next are separate undo steps.
+    func rowTextViewBreakTypingRun(_ view: RowTextView)
+    /// `showsMarkers` changed, so the text has to be styled again.
+    func rowTextViewDidToggleMarkers(_ view: RowTextView)
     /// A click on a `#tag`. `name` has no `#`.
     func rowTextView(_ view: RowTextView, didClickTag name: String)
     /// Every tag in the outline without its `#`, most used first.
@@ -58,13 +62,27 @@ final class RowTextView: NSTextView {
     /// Whether this is a note. A note has as many lines as it likes, so Return
     /// and the selection keys work as in any text.
     private(set) var isNote = false
+    /// Opens a link that was clicked.
+    var openLink: (URL) -> Void = { NSWorkspace.shared.open($0) }
     private var minimumHeight = RowStyle.lineHeight
+    /// Whether the Markdown markers show. They do while the caret is here.
+    private(set) var showsMarkers = false {
+        didSet {
+            if showsMarkers != oldValue {
+                keyHandler?.rowTextViewDidToggleMarkers(self)
+            }
+        }
+    }
 
-    static func makeNote(font: NSFont = RowStyle.noteFont) -> RowTextView {
+    static func makeNote(
+        font: NSFont = RowStyle.noteFont,
+        lineHeight: CGFloat = RowStyle.noteLineHeight
+    ) -> RowTextView {
         let view = make()
         view.isNote = true
         view.font = font
-        view.minimumHeight = ceil(font.ascender - font.descender + font.leading)
+        view.defaultParagraphStyle = RowStyle.paragraphStyle(lineHeight: lineHeight)
+        view.minimumHeight = lineHeight
         view.setAccessibilityLabel("Note")
         return view
     }
@@ -82,6 +100,7 @@ final class RowTextView: NSTextView {
         view.textContainer?.widthTracksTextView = true
         view.textContainer?.heightTracksTextView = false
         view.font = RowStyle.font
+        view.defaultParagraphStyle = RowStyle.paragraphStyle(lineHeight: RowStyle.lineHeight)
         view.isAutomaticQuoteSubstitutionEnabled = false
         view.isAutomaticDashSubstitutionEnabled = false
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -103,6 +122,7 @@ final class RowTextView: NSTextView {
     }
 
     override func didChangeText() {
+        showMarkersIfFocused()
         super.didChangeText()
         invalidateIntrinsicContentSize()
 
@@ -157,6 +177,10 @@ final class RowTextView: NSTextView {
     override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
         if became {
+            // After a click, `mouseDown` shows the markers once it is over.
+            if !isBeingClicked {
+                showsMarkers = true
+            }
             keyHandler?.rowTextViewDidFocus(self)
         }
         return became
@@ -165,18 +189,55 @@ final class RowTextView: NSTextView {
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
         if resigned {
+            cancelShowingMarkers()
+            showsMarkers = false
             keyHandler?.rowTextViewDidBlur(self)
         }
         return resigned
     }
 
+    // MARK: Markers
+
+    /// Whether the event being handled is a click in this text.
+    private var isBeingClicked: Bool {
+        guard let event = NSApp.currentEvent, event.type == .leftMouseDown, event.window === window else { return false }
+        return bounds.contains(convert(event.locationInWindow, from: nil))
+    }
+
+    @objc private func showMarkersIfFocused() {
+        cancelShowingMarkers()
+        if window?.firstResponder === self {
+            showsMarkers = true
+        }
+    }
+
+    /// The markers push the text aside. Waiting until a double click can no
+    /// longer follow keeps the words where they are for it.
+    private func showMarkersAfterClick() {
+        guard !showsMarkers else { return }
+        perform(#selector(showMarkersIfFocused), with: nil, afterDelay: NSEvent.doubleClickInterval)
+    }
+
+    private func cancelShowingMarkers() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showMarkersIfFocused), object: nil)
+    }
+
     /// Paste, drop and services all read text through here.
     override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if !isNote, keyHandler?.rowTextView(self, pasteRowsFrom: pboard) == true {
+            return true
+        }
+        let selection = selectedRange()
+        if selection.length > 0, let address = pboard.string(forType: .string),
+           let link = OutlineLinks.link(to: address, titled: selection, in: string) {
+            // An address pasted over text makes that text a link.
+            keyHandler?.rowTextViewBreakTypingRun(self)
+            insertText(link, replacementRange: selection)
+            keyHandler?.rowTextViewBreakTypingRun(self)
+            return true
+        }
         if isNote {
             return super.readSelection(from: pboard, type: type)
-        }
-        if keyHandler?.rowTextView(self, pasteRowsFrom: pboard) == true {
-            return true
         }
         if let text = pboard.string(forType: .string),
            text.contains(where: \.isNewline),
@@ -256,12 +317,20 @@ final class RowTextView: NSTextView {
         super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
     }
 
-    /// A plain click on a tag filters by it instead of placing the caret.
+    /// A plain click on a tag filters by it, and one on a link opens it,
+    /// instead of placing the caret.
     override func mouseDown(with event: NSEvent) {
+        cancelShowingMarkers()
+        defer { showMarkersAfterClick() }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if event.clickCount == 1, modifiers.isEmpty,
            let name = tag(at: convert(event.locationInWindow, from: nil)) {
             keyHandler?.rowTextView(self, didClickTag: name)
+            return
+        }
+        if event.clickCount == 1, modifiers.isEmpty || modifiers == .command,
+           let url = link(at: convert(event.locationInWindow, from: nil)), isClick(event) {
+            openLink(url)
             return
         }
         if isNote {
@@ -296,6 +365,45 @@ final class RowTextView: NSTextView {
         keyHandler?.rowTextViewDidEndDragSelecting(self)
     }
 
+    /// Follows the mouse until it is let go. A drag that starts on a link
+    /// selects text as it does anywhere else.
+    private func isClick(_ event: NSEvent) -> Bool {
+        let start = event.locationInWindow
+        while let next = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+            if next.type == .leftMouseUp {
+                return true
+            }
+            if hypot(next.locationInWindow.x - start.x, next.locationInWindow.y - start.y) > 3 {
+                return false
+            }
+        }
+        return false
+    }
+
+    /// The link whose title, or whose address if it stands on its own, is at
+    /// `point`. The dimmed address after a title takes the caret, to edit it.
+    private func link(at point: NSPoint) -> URL? {
+        guard let layoutManager = textLayoutManager else { return nil }
+        let place = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        let start = layoutManager.documentRange.location
+        for span in InlineMarkdown.spans(in: string) {
+            guard let url = span.url,
+                  let from = layoutManager.location(start, offsetBy: span.content.location),
+                  let to = layoutManager.location(from, offsetBy: span.content.length),
+                  let range = NSTextRange(location: from, end: to) else { continue }
+            var isHit = false
+            // A link can go on over several lines.
+            layoutManager.enumerateTextSegments(in: range, type: .standard) { _, frame, _, _ in
+                isHit = frame.contains(place)
+                return !isHit
+            }
+            if isHit {
+                return url
+            }
+        }
+        return nil
+    }
+
     private func tag(at point: NSPoint) -> String? {
         guard let window, string.contains("#") else { return nil }
         let index = characterIndexForInsertion(at: point)
@@ -322,6 +430,7 @@ final class RowTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        showMarkersIfFocused()
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         var command: RowCommand?
         if flags == [.command, .shift], event.keyCode == 126 {

@@ -8,6 +8,7 @@ public enum InlineMarkdown {
         case italic
         case code
         case strikethrough
+        /// `[title](address)`, or an address on its own, which has no markers.
         case link
         /// `#tag`. The content is the name without the `#`.
         case tag
@@ -19,16 +20,20 @@ public enum InlineMarkdown {
         public let range: NSRange
         /// The styled text between the markers.
         public let content: NSRange
+        /// Where a link leads. Nil for other styles, and for a link whose
+        /// address cannot be opened.
+        public var url: URL?
     }
 
     private static let patterns: [(Style, NSRegularExpression)] = {
         let sources: [(Style, String)] = [
             (.code, #"`([^`\n]+)`"#),
+            // The address may have pairs of parentheses in it.
+            (.link, #"\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)"#),
             (.bold, #"\*\*(?=\S)(.+?)(?<=\S)\*\*"#),
             (.italic, #"(?<![\*\w])\*(?=[^\s\*])(.+?)(?<=[^\s\*])\*(?!\*)"#),
             (.italic, #"(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)"#),
             (.strikethrough, #"~~(?=\S)(.+?)(?<=\S)~~"#),
-            (.link, #"\[([^\]\n]+)\]\([^)\s]+\)"#),
             // A tag needs a letter, so "#1" stays a number. It runs last, after
             // the code and link ranges are known.
             (.tag, #"(?<![\w#&/])#((?=[\w\-/]*\p{L})\w[\w\-/]*)"#),
@@ -70,23 +75,52 @@ public enum InlineMarkdown {
         var spans: [Span] = []
         var codeRanges: [NSRange] = []
         var linkRanges: [NSRange] = []
+        var addressRanges: [NSRange] = []
+        func overlaps(_ range: NSRange, _ others: [NSRange]) -> Bool {
+            others.contains { NSIntersectionRange($0, range).length > 0 }
+        }
+        /// Addresses on their own. They are looked for once code and written
+        /// out links are known, since those can have an address in them.
+        func addBareLinks() {
+            for (range, url) in OutlineLinks.addresses(in: text) where !overlaps(range, codeRanges + linkRanges) {
+                linkRanges.append(range)
+                addressRanges.append(range)
+                spans.append(Span(style: .link, range: range, content: range, url: url))
+            }
+        }
 
         for (style, regex) in patterns where wanted?.contains(style) != false {
             for match in regex.matches(in: text, range: whole) {
                 // Markdown inside inline code is literal.
-                if style != .code, codeRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                if style != .code, overlaps(match.range, codeRanges) {
                     continue
                 }
                 // A "#" inside a link is part of its address or title.
-                if style == .tag, linkRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                if style == .tag, overlaps(match.range, linkRanges) {
                     continue
                 }
+                let content = match.range(at: 1)
+                // Nor does a "_" or "*" in an address style anything.
+                let end = NSMaxRange(content)
+                let markers = [
+                    NSRange(location: match.range.location, length: content.location - match.range.location),
+                    NSRange(location: end, length: NSMaxRange(match.range) - end),
+                ]
+                if style != .code, style != .link, markers.contains(where: { overlaps($0, addressRanges) }) {
+                    continue
+                }
+                var url: URL?
                 if style == .code {
                     codeRanges.append(match.range)
                 } else if style == .link {
                     linkRanges.append(match.range)
+                    addressRanges.append(match.range(at: 2))
+                    url = OutlineLinks.url(for: (text as NSString).substring(with: match.range(at: 2)))
                 }
-                spans.append(Span(style: style, range: match.range, content: match.range(at: 1)))
+                spans.append(Span(style: style, range: match.range, content: content, url: url))
+            }
+            if style == .link {
+                addBareLinks()
             }
         }
         return spans.sorted { $0.range.location < $1.range.location }

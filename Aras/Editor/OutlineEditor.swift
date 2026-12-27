@@ -10,6 +10,8 @@ struct OutlineEditor: NSViewRepresentable {
     let query: String
     /// Shows the tasks due today or overdue as one flat list, not the outline.
     var showsToday = false
+    /// Room above the first row. More of it when the rows start under the toolbar.
+    var topInset: CGFloat = 8
 
     func makeCoordinator() -> OutlineEditorController {
         OutlineEditorController(store: store)
@@ -20,6 +22,20 @@ struct OutlineEditor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
+        if nsView.contentInsets.top != topInset {
+            // Stays at the top if it was there, so the first row keeps clear of the toolbar.
+            let wasAtTop = nsView.contentView.bounds.minY <= -nsView.contentInsets.top + 1
+            nsView.automaticallyAdjustsContentInsets = false
+            nsView.contentInsets.top = topInset
+            if wasAtTop {
+                // After this pass of layout, which would put the old position back.
+                let inset = topInset
+                DispatchQueue.main.async {
+                    nsView.contentView.scroll(to: NSPoint(x: 0, y: -inset))
+                    nsView.reflectScrolledClipView(nsView.contentView)
+                }
+            }
+        }
         context.coordinator.show(root: rootID, query: query, today: showsToday)
     }
 
@@ -116,6 +132,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             focus(first.id, caret: 0)
         }
         store.onDayChanged = { [weak self] in self?.dayChanged() }
+        focusAfterZoom = store.firstFocus
 
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
@@ -319,7 +336,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         cell.identifier = RowCellView.reuseIdentifier
         cell.delegate = self
         cell.rowTextView.outlineUndoManager = store.undoManager
-        configure(cell, node: node, depth: rows[row].depth)
+        configure(cell, node: node, row: row)
         return cell
     }
 
@@ -372,7 +389,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     @discardableResult
-    private func configure(_ cell: RowCellView, node: OutlineNode, depth: Int) -> Bool {
+    private func configure(_ cell: RowCellView, node: OutlineNode, row: Int) -> Bool {
         let meta = meta(for: node)
         mark(cell, id: node.id)
         if showsToday {
@@ -391,13 +408,22 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
         return cell.configure(
             node: node,
-            depth: depth,
+            depth: rows[row].depth,
             hasChildren: store.outline.hasChildren(node.id),
             meta: meta.text,
             metaIsUrgent: meta.isUrgent,
             search: search,
-            isNoteOpen: node.id == openNoteID
+            isNoteOpen: node.id == openNoteID,
+            hasGapAbove: hasGapAbove(row: row)
         )
+    }
+
+    /// Whether a top-level row starts a group of rows or comes right after
+    /// one. Leaving room there shows where each group begins and ends.
+    private func hasGapAbove(row: Int) -> Bool {
+        guard row > 0, rows[row].depth == 0 else { return false }
+        let previous = rows[row - 1]
+        return store.outline.hasChildren(rows[row].id) || previous.depth > 0 || store.outline.hasChildren(previous.id)
     }
 
     /// Where a caret ends up once `removed` has been cut from the text.
@@ -524,7 +550,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         tableView.enumerateAvailableRowViews { rowView, row in
             guard rows.indices.contains(row), let node = store.outline[rows[row].id],
                   let cell = rowView.view(atColumn: 0) as? RowCellView else { return }
-            if configure(cell, node: node, depth: rows[row].depth) {
+            if configure(cell, node: node, row: row) {
                 changed.insert(row)
             }
         }
@@ -730,6 +756,17 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         reconfigureRowsOnScreen()
     }
 
+    /// Waits as `rowCellDidLeaveNote` does. The caret can also leave in the
+    /// middle of an update of the table.
+    func rowCellDidRewrap(_ cell: RowCellView) {
+        RunLoop.main.perform(inModes: [.default]) { [weak self, weak cell] in
+            MainActor.assumeIsolated {
+                guard let self, let cell else { return }
+                self.measure(cell)
+            }
+        }
+    }
+
     /// Fits a row's height to what was just typed in it.
     private func measure(_ cell: RowCellView) {
         let row = tableView.row(for: cell)
@@ -912,6 +949,10 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
         reload(focus: target.id, caret: target.utf16Offset)
         return true
+    }
+
+    func rowCellBreakTypingRun(_ cell: RowCellView) {
+        store.breakTypingRun()
     }
 
     func rowCellDidFocus(_ cell: RowCellView) {

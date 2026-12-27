@@ -5,41 +5,136 @@ import OutlineCore
 @MainActor
 enum RowStyle {
     static let font = NSFont.systemFont(ofSize: 14)
-    /// Rows that group others are set a weight heavier, so depth reads at a glance.
-    static let headingFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
-    static let metaFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    static let metaFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
     /// For a note under its row. On the zoomed page a note is as large as the rows.
     static let noteFont = NSFont.systemFont(ofSize: 12.5)
-    static let noteLineHeight = ceil(noteFont.ascender - noteFont.descender + noteFont.leading)
-    static let lineHeight = ceil(font.ascender - font.descender + font.leading)
+    /// The lines of a row are this far apart, so a row that wraps keeps the
+    /// rhythm of the list.
+    static let lineHeight: CGFloat = 20
+    static let noteLineHeight: CGFloat = 17
+    static let pageNoteLineHeight: CGFloat = 21
     /// A one-line row is this tall, which sets the rhythm of the whole outline.
-    static let rowHeight: CGFloat = 26
+    static let rowHeight: CGFloat = 28
     static let topPadding = floor((rowHeight - lineHeight) / 2)
     static let bottomPadding = rowHeight - lineHeight - topPadding
+    /// The room above a top-level row that groups others, and above the row
+    /// after its group, which sets the groups apart.
+    static let groupGap: CGFloat = 14
     /// The outline stays this wide and centres itself in a wider window.
     static let columnWidth: CGFloat = 640
 
-    static func baseAttributes(isCompleted: Bool, isHeading: Bool = false) -> [NSAttributedString.Key: Any] {
-        [
-            .font: isHeading ? headingFont : font,
-            .foregroundColor: isCompleted ? NSColor.secondaryLabelColor : NSColor.labelColor,
-            .strikethroughStyle: isCompleted ? NSUnderlineStyle.single.rawValue : 0,
-        ]
+    /// How much a row stands out for the rows it groups, so depth reads at a glance.
+    enum Emphasis {
+        case none
+        /// A row somewhere in the outline that groups others.
+        case parent
+        /// A top-level row that groups others.
+        case heading
+        /// A heading with bold words in it, which would not stand out in a row that is heavy all over.
+        case plainHeading
+
+        @MainActor var font: NSFont {
+            switch self {
+            case .none: RowStyle.font
+            case .parent: RowStyle.parentFont
+            case .heading: RowStyle.headingFont
+            case .plainHeading: RowStyle.plainHeadingFont
+            }
+        }
+    }
+
+    private static let parentFont = NSFont.systemFont(ofSize: 14, weight: .medium)
+    private static let headingFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
+    private static let plainHeadingFont = NSFont.systemFont(ofSize: 15)
+
+    // MARK: Colours
+
+    /// Notes, dates and counts. `secondaryLabelColor` is too faint for text this small.
+    static let secondaryText = ink(light: 0.62, dark: 0.66)
+    /// A task that is done.
+    static let completedText = ink(light: 0.55, dark: 0.5)
+    /// Bullets, empty checkboxes and disclosure arrows.
+    static let glyph = ink(light: 0.45, dark: 0.45)
+    /// The indent guides, which only have to be findable.
+    static let guide = ink(light: 0.07, dark: 0.08)
+    /// A date that is due. `systemOrange` cannot be read on a white page.
+    static let urgentText = NSColor(name: nil) { appearance in
+        isDark(appearance) ? .systemOrange : NSColor(srgbRed: 0.72, green: 0.31, blue: 0, alpha: 1)
+    }
+
+    private nonisolated static func isDark(_ appearance: NSAppearance) -> Bool {
+        let dark: [NSAppearance.Name] = [.darkAqua, .accessibilityHighContrastDarkAqua]
+        return appearance.bestMatch(from: [.aqua, .accessibilityHighContrastAqua] + dark).map(dark.contains) ?? false
+    }
+
+    /// Black on a light page and white on a dark one, stronger when more contrast is asked for.
+    private nonisolated static func ink(light: CGFloat, dark: CGFloat) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let isDark = isDark(appearance)
+            let isHighContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let alpha = (isDark ? dark : light) + (isHighContrast ? 0.2 : 0)
+            return NSColor(white: isDark ? 1 : 0, alpha: min(alpha, 1))
+        }
+    }
+
+    // MARK: Text
+
+    /// Lines `lineHeight` apart with the text in the middle of each. Left to
+    /// itself, TextKit puts all the extra room above the text.
+    static func lineAttributes(font: NSFont, lineHeight: CGFloat) -> [NSAttributedString.Key: Any] {
+        let natural = font.ascender - font.descender + font.leading
+        return [.paragraphStyle: paragraphStyle(lineHeight: lineHeight), .baselineOffset: (lineHeight - natural) / 2]
+    }
+
+    static func paragraphStyle(lineHeight: CGFloat) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.minimumLineHeight = lineHeight
+        style.maximumLineHeight = lineHeight
+        return style
+    }
+
+    static func baseAttributes(isCompleted: Bool, emphasis: Emphasis = .none) -> [NSAttributedString.Key: Any] {
+        var attributes = lineAttributes(font: emphasis.font, lineHeight: lineHeight)
+        attributes[.font] = emphasis.font
+        attributes[.foregroundColor] = isCompleted ? completedText : NSColor.labelColor
+        attributes[.strikethroughStyle] = isCompleted ? NSUnderlineStyle.single.rawValue : 0
+        if emphasis == .heading {
+            attributes[.kern] = -0.1
+        }
+        return attributes
+    }
+
+    static func noteAttributes(
+        font: NSFont = noteFont,
+        lineHeight: CGFloat = noteLineHeight,
+        color: NSColor = .labelColor
+    ) -> [NSAttributedString.Key: Any] {
+        var attributes = lineAttributes(font: font, lineHeight: lineHeight)
+        attributes[.font] = font
+        attributes[.foregroundColor] = color
+        return attributes
     }
 
     /// Restyles the whole row. Rows are short, so this runs on every edit.
-    /// The Markdown markers stay in the text and are dimmed.
+    /// The Markdown markers stay in the text. They are dimmed if `showsMarkers`,
+    /// which is for the row being edited, and take up no room otherwise.
     /// `highlights` are the ranges a search matched.
     static func apply(
         to storage: NSTextStorage,
         isCompleted: Bool,
-        isHeading: Bool = false,
+        emphasis: Emphasis = .none,
+        showsMarkers: Bool = false,
         highlights: [NSRange] = []
     ) {
         let whole = NSRange(location: 0, length: storage.length)
         storage.beginEditing()
-        storage.setAttributes(baseAttributes(isCompleted: isCompleted, isHeading: isHeading), range: whole)
-        applyMarkdown(to: storage, color: isCompleted ? .secondaryLabelColor : .labelColor, highlights: highlights)
+        storage.setAttributes(baseAttributes(isCompleted: isCompleted, emphasis: emphasis), range: whole)
+        applyMarkdown(
+            to: storage,
+            color: isCompleted ? completedText : .labelColor,
+            showsMarkers: showsMarkers,
+            highlights: highlights
+        )
         storage.endEditing()
     }
 
@@ -47,21 +142,28 @@ enum RowStyle {
     static func applyNote(
         to text: NSMutableAttributedString,
         font: NSFont = noteFont,
+        lineHeight: CGFloat = noteLineHeight,
         color: NSColor = .labelColor,
+        showsMarkers: Bool = false,
         highlights: [NSRange] = []
     ) {
         text.beginEditing()
-        text.setAttributes([.font: font, .foregroundColor: color], range: NSRange(location: 0, length: text.length))
-        applyMarkdown(to: text, color: color, highlights: highlights)
+        text.setAttributes(
+            noteAttributes(font: font, lineHeight: lineHeight, color: color),
+            range: NSRange(location: 0, length: text.length)
+        )
+        applyMarkdown(to: text, color: color, showsMarkers: showsMarkers, highlights: highlights)
         text.endEditing()
     }
 
     private static func applyMarkdown(
         to storage: NSMutableAttributedString,
         color: NSColor,
+        showsMarkers: Bool,
         highlights: [NSRange]
     ) {
-        for span in InlineMarkdown.spans(in: storage.string) {
+        let spans = InlineMarkdown.spans(in: storage.string)
+        for span in spans {
             storage.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: span.range)
             storage.addAttribute(.foregroundColor, value: color, range: span.content)
 
@@ -81,14 +183,43 @@ enum RowStyle {
                 storage.addAttribute(.foregroundColor, value: NSColor.controlAccentColor, range: span.range)
                 storage.addAttribute(.cursor, value: NSCursor.pointingHand, range: span.range)
             case .link:
+                // One that leads nowhere does not look as if it could be clicked.
+                guard span.url != nil else { continue }
+                storage.addAttribute(.cursor, value: NSCursor.pointingHand, range: span.content)
                 storage.addAttribute(.foregroundColor, value: NSColor.linkColor, range: span.content)
                 storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: span.content)
+            }
+        }
+        if !showsMarkers {
+            // Last, so no style around a marker makes it larger again.
+            for span in spans {
+                hideMarkers(of: span, in: storage)
             }
         }
         for range in highlights where NSMaxRange(range) <= storage.length {
             storage.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.4), range: range)
         }
     }
+
+    /// Leaves the markers in the text, so places in it mean the same whether
+    /// they show or not, but too small to see. A link keeps its markers, since
+    /// they are the only sign of where it leads, and a tag keeps its "#".
+    private static func hideMarkers(of span: InlineMarkdown.Span, in storage: NSMutableAttributedString) {
+        switch span.style {
+        case .link, .tag:
+            return
+        case .bold, .italic, .code, .strikethrough:
+            let end = NSMaxRange(span.content)
+            for marker in [
+                NSRange(location: span.range.location, length: span.content.location - span.range.location),
+                NSRange(location: end, length: NSMaxRange(span.range) - end),
+            ] {
+                storage.addAttributes([.font: hiddenFont, .foregroundColor: NSColor.clear], range: marker)
+            }
+        }
+    }
+
+    private static let hiddenFont = NSFont.systemFont(ofSize: 0.01)
 
     /// Adds a trait on top of whatever font is there, so bold and italic combine.
     private static func addTrait(_ trait: NSFontTraitMask, to storage: NSMutableAttributedString, in range: NSRange) {

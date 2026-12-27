@@ -13,6 +13,16 @@ public enum FractionalIndex {
         return String(decoding: midpoint(a[...], b.map { $0[...] }), as: UTF8.self)
     }
 
+    /// Returns `count` keys in order between `lower` and `upper`. They are
+    /// spread out, so they stay short however many there are.
+    static func keys(_ count: Int, between lower: String?, and upper: String?) -> [String] {
+        guard count > 0 else { return [] }
+        let middle = key(between: lower, and: upper)
+        let before = count / 2
+        return keys(before, between: lower, and: middle) + [middle]
+            + keys(count - before - 1, between: middle, and: upper)
+    }
+
     private static func midpoint(_ a: ArraySlice<UInt8>, _ b: ArraySlice<UInt8>?) -> [UInt8] {
         if let b {
             // Strip the common prefix, reading `a` as padded with zero digits.
