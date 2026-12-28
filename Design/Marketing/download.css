@@ -1,0 +1,59 @@
+main {padding:clamp(28px,5vh,64px) 0;gap:clamp(26px,4.4vh,52px)}
+h1 {margin:21px 0 10px;letter-spacing:-.046em}
+.download {
+  display:inline-flex;align-items:center;justify-content:center;gap:9px;
+  font-weight:560;letter-spacing:-.015em;text-decoration:none;
+  border-radius:30px;padding:0 23px;height:49px;color:white;
+  background:#0968e9;box-shadow:0 2px 4px #114fba20;
+}
+.download:hover {filter:brightness(.92)}
+.download:focus-visible {outline:3px solid #589dfa;outline-offset:4px}
+.download svg {margin:0;color:inherit}
+.requirements {font-size:13px;letter-spacing:0;color:#696d74;line-height:1.5}
+.action {margin-top:24px}
+.blue .requirements {margin-top:10px}
+.top {background:white}
+.top main {width:min(89%,1100px);padding-top:28px;align-content:start}
+.top .masthead {display:flex;align-items:center;justify-content:space-between}
+.top .brand {font-size:24px;gap:9px}
+.top img {width:36px}
+.top .download {background:#191b20;height:41px;font-size:15px;padding:0 18px;box-shadow:none}
+.top .action {margin:0;display:flex;align-items:center;gap:19px}
+.top h1 {margin-top:clamp(42px,7vh,92px)}
+.top figure {max-width:850px;margin:auto}
+.light {background:#f7f8fa}
+.light .brand {flex-direction:column;gap:10px;font-size:23px}
+.light img {width:60px}
+.light h1 {font-size:clamp(40px,4.6vw,62px)}
+.light .action {display:flex;align-items:center;justify-content:center;gap:16px}
+.light .download {background:white;color:#1260ce;border:1px solid #c4d2e7;border-radius:12px;box-shadow:0 2px 3px #1231590a}
+.light .requirements {text-align:left}
+.light .requirements span {display:none}
+.light main {padding-block:32px}
+@media(max-height:880px) and (min-width:701px) {
+ main {padding:24px 0;gap:26px}
+ h1,.light h1 {font-size:52px;margin:15px 0 7px}
+ .top h1 {margin-top:32px}
+ .action {margin-top:16px}
+ .light .brand {flex-direction:row}
+ .light img {width:40px}
+ figure {font-size:16px;padding-bottom:1.7em}
+ figure>ul {margin-top:.4em}
+}
+@media(max-width:700px) {
+ main,.top main {width:92%;padding:30px 0 42px}
+ .top .action {display:block}
+ .top .download {height:38px;padding:0 14px;font-size:14px}
+ .top .requirements {position:absolute;top:83px;right:4%;font-size:11px}
+ .top h1 {margin-top:72px}
+ .light h1 {font-size:9.2vw}
+ .light .action {flex-direction:column;gap:10px}
+ .light .requirements {text-align:center}
+ .light br {display:none}
+ .light .requirements span {display:inline}
+ .download {font-size:15px;height:45px}
+ .requirements {font-size:12px;padding:0}
+ .action {margin-top:20px}
+}
+
+@media(max-width:700px) { .macos h1 {font-size:8.65vw} }
