@@ -611,6 +611,54 @@ private struct Editor {
         }
     }
 
+    @Test func theAccountAndPositionAreKept() throws {
+        try withStorage { storage in
+            var storage = storage
+            var outline = Outline()
+            outline.insert(text: "a")
+            var sync = OutlineSyncState(account: "me")
+            sync.position = Data([1, 2, 3])
+            #expect(sync.isEmpty)
+            try storage.save(outline, sync: sync)
+            var reopened = OutlineStorage(outlineURL: storage.outlineURL)
+            let saved = try reopened.load().sync
+            #expect(saved == sync)
+            #expect(saved?.account == "me")
+            #expect(saved?.position == Data([1, 2, 3]))
+        }
+    }
+
+    @Test func eachServerHasItsOwnSyncState() throws {
+        try withStorage { storage in
+            let (outline, sync) = sample()
+            var development = OutlineStorage(outlineURL: storage.outlineURL, server: "development")
+            var production = OutlineStorage(outlineURL: storage.outlineURL)
+            #expect(development.syncURL != production.syncURL)
+            try development.save(outline, sync: sync)
+            let other = try production.load()
+            #expect(other.outline == outline)
+            #expect(other.sync == nil)
+        }
+    }
+
+    @Test func readingAlikeIgnoresIdsOnly() {
+        func make(_ last: String) -> (Outline, UUID) {
+            var outline = Outline()
+            let top = outline.insert(text: "top")
+            outline.insert(text: last, parent: top)
+            return (outline, top)
+        }
+        let (a, topA) = make("x")
+        var (b, topB) = make("x")
+        #expect(a.readsLike(b))
+        #expect(!a.readsLike(make("y").0))
+        b.insert(text: "more")
+        #expect(!a.readsLike(b))
+        #expect(a.readsLike(b, under: topA, topB))
+        b.insert(text: "below", parent: topB)
+        #expect(!a.readsLike(b, under: topA, topB))
+    }
+
     @Test func anOlderOutlineDropsTheSyncStateForGood() throws {
         try withStorage { storage in
             var storage = storage

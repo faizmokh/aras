@@ -537,6 +537,25 @@ public struct Outline: Equatable, Sendable {
 
     // MARK: Syncing
 
+    /// Whether another outline reads the same, whatever the ids of its nodes.
+    public func readsLike(_ other: Outline) -> Bool {
+        count == other.count && readsLike(other, under: nil, nil)
+    }
+
+    /// Whether what is under a node here reads the same as what is under a
+    /// node in another outline.
+    public func readsLike(_ other: Outline, under mine: UUID?, _ theirs: UUID?) -> Bool {
+        func matches(_ a: UUID?, _ b: UUID?) -> Bool {
+            let mine = children(of: a)
+            let theirs = other.children(of: b)
+            return mine.count == theirs.count && zip(mine, theirs).allSatisfy {
+                $0.text == $1.text && $0.note == $1.note && $0.kind == $1.kind
+                    && $0.completedAt == $1.completedAt && $0.dueDate == $1.dueDate && matches($0.id, $1.id)
+            }
+        }
+        return matches(mine, theirs)
+    }
+
     /// Dates every node that differs from `old` as changed now. Undo and a
     /// restored backup put old nodes back, but to other devices that is the
     /// newest change there is.

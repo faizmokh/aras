@@ -31,9 +31,12 @@ public struct OutlineStorage: Sendable {
     public let syncURL: URL
     private var stamp = Stamp()
 
-    public init(outlineURL: URL) {
+    /// `server` names the server that is synced with, if it is not the usual
+    /// one. Each has a file of its own, as what one holds says nothing of another.
+    public init(outlineURL: URL, server: String? = nil) {
         self.outlineURL = outlineURL
-        syncURL = outlineURL.deletingPathExtension().appendingPathExtension("sync")
+        let name = outlineURL.deletingPathExtension()
+        syncURL = (server.map { name.appendingPathExtension($0) } ?? name).appendingPathExtension("sync")
     }
 
     /// Reads both files. The sync state is `nil` if there is none that goes

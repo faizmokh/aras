@@ -30,6 +30,8 @@ public struct OutlineSyncState: Equatable, Sendable {
     struct Extras: Codable {
         var deletedAt: [String: Date] = [:]
         var adopted: [String: UUID] = [:]
+        var account: String?
+        var position: Data?
     }
 
     /// The last version of each node that this device and the server agreed on.
@@ -40,7 +42,20 @@ public struct OutlineSyncState: Equatable, Sendable {
     /// that parent. They are not to be sent as moved.
     private var adopted: [UUID: UUID] = [:]
 
-    public init() {}
+    /// Whose copy on the server this is about. Next to the records of another
+    /// account it would be read as edits and deletions made here.
+    public private(set) var account: String?
+    /// How far the changes on the server have been read, as the sync engine
+    /// keeps it. It must never be ahead of `records`: changes it skips would
+    /// not arrive again. Behind is fine, since a change can be merged twice.
+    public var position: Data?
+
+    public init(account: String? = nil) {
+        self.account = account
+    }
+
+    /// Whether nothing has been synced yet.
+    public var isEmpty: Bool { records.isEmpty }
 
     /// The last synced version of a node.
     public subscript(id: UUID) -> SyncRecord? { records[id] }
@@ -55,10 +70,12 @@ public struct OutlineSyncState: Equatable, Sendable {
         for (id, parent) in extras.adopted {
             if let id = UUID(uuidString: id) { adopted[id] = parent }
         }
+        account = extras.account
+        position = extras.position
     }
 
     var extras: Extras {
-        var extras = Extras()
+        var extras = Extras(account: account, position: position)
         for (id, record) in records {
             if let date = record.deletedAt { extras.deletedAt[id.uuidString] = date }
         }
