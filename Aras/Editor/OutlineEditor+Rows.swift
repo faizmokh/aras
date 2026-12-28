@@ -59,12 +59,16 @@ extension OutlineEditorController: OutlineTableViewHandling {
     func markRows() {
         tableView.enumerateAvailableRowViews { rowView, row in
             guard rows.indices.contains(row), let cell = rowView.view(atColumn: 0) as? RowCellView else { return }
-            mark(cell, id: rows[row].id)
+            mark(cell, id: rows[row].id, row: row)
         }
     }
 
-    func mark(_ cell: RowCellView, id: UUID) {
-        cell.isRowSelected = highlighted.contains(id)
+    func mark(_ cell: RowCellView, id: UUID, row: Int) {
+        let isSelected = highlighted.contains(id)
+        cell.isRowSelected = isSelected
+        // The ends of a block of selected rows are rounded.
+        cell.startsSelection = isSelected && !(row > 0 && highlighted.contains(rows[row - 1].id))
+        cell.endsSelection = isSelected && !(row + 1 < rows.count && highlighted.contains(rows[row + 1].id))
         cell.isBeingDragged = drag.all.contains(id)
         cell.isDropParent = drag.parent == id
         cell.isDraggable = canDragRows

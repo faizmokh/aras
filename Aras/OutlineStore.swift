@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import OutlineCore
@@ -105,6 +106,13 @@ final class OutlineStore {
     /// Called after undo or redo replaced the outline, with the caret to restore.
     @ObservationIgnored var onRestore: ((EditorFocus?) -> Void)?
 
+    /// Called after changes from another device came in. Set by the editor.
+    @ObservationIgnored var onRemoteChange: ((EditorFocus?) -> Void)?
+    /// Called each time the outline has been saved. Set by the sync.
+    @ObservationIgnored var onSaved: (() -> Void)?
+    /// When text was last typed.
+    @ObservationIgnored private var lastTyped = ContinuousClock.now - .seconds(60)
+
     /// Runs a command on the row that has the caret. Set by the editor.
     @ObservationIgnored var commandHandler: ((RowCommand) -> Void)?
 
@@ -140,13 +148,13 @@ final class OutlineStore {
     init() {
         // Keep the original storage directory so existing outlines and backups stay accessible.
         let url = URL.applicationSupportDirectory
-            .appending(path: "Kerja", directoryHint: .isDirectory)
+            .appending(path: CloudSetup.testFolder ?? "Kerja", directoryHint: .isDirectory)
             .appending(path: "outline.json")
         fileURL = url
         backups = OutlineBackups(
             folder: url.deletingLastPathComponent().appending(path: "Backups", directoryHint: .isDirectory)
         )
-        var storage = OutlineStorage(outlineURL: url)
+        var storage = OutlineStorage(outlineURL: url, server: CloudSetup.isProduction ? nil : "development")
 
         guard FileManager.default.fileExists(atPath: url.path) else {
             writer = OutlineFileWriter(storage: storage, backups: backups)
@@ -249,6 +257,7 @@ final class OutlineStore {
             result = change(&outline)
 
         case .typing(let id):
+            lastTyped = .now
             if typingRunID != id {
                 registerUndo(restoring: snapshot())
                 typingRunID = id
@@ -391,6 +400,17 @@ final class OutlineStore {
             UserDefaults.standard.set(Array(recent.prefix(20)), forKey: Self.recentDestinationsKey)
         }
         moveNotice = MoveNotice(text: "Moved \(ids.count == 1 ? "1 row" : "\(ids.count) rows") to \(title)")
+    }
+
+    /// The rows being dragged by their bullets, for a drop outside the outline.
+    var draggedIDs: [UUID] = []
+
+    /// Sends the dragged rows to the end of `parent`, as a drop on its crumb does.
+    func moveDraggedRows(to parent: UUID?, title: String) -> Bool {
+        let ids = draggedIDs
+        guard !ids.isEmpty, outline.canMove(ids, under: parent), moveHandler?(ids, parent) == true else { return false }
+        moveNotice = MoveNotice(text: "Moved \(ids.count == 1 ? "1 row" : "\(ids.count) rows") to \(title)")
+        return true
     }
 
     func dismissMoveNotice() {
@@ -550,16 +570,90 @@ final class OutlineStore {
         scheduleSave()
     }
 
+    /// Starts over with an account, knowing nothing of what it holds. The
+    /// outline stays, and is backed up before anything is merged into it.
+    func beginSync(account: String) {
+        saveNow()
+        writer.backUpBeforeNextWrite()
+        syncState = OutlineSyncState(account: account)
+        syncVersion += 1
+        version += 1
+        scheduleSave()
+    }
+
+    /// Forgets the server. Syncing again later starts from the beginning.
+    func endSync() {
+        syncState = OutlineSyncState()
+        syncVersion += 1
+        version += 1
+        scheduleSave()
+    }
+
+    /// Notes how far the server has been read. It is saved with the next
+    /// change, and if it never is, the same changes are only read again.
+    func noteSyncPosition(_ position: Data) {
+        syncState?.position = position
+    }
+
+    /// Whether changes from elsewhere should wait, so the row being typed in
+    /// or dragged does not change under the user's hands.
+    var isBusy: Bool {
+        ContinuousClock.now - lastTyped < .milliseconds(1500)
+            || NSEvent.pressedMouseButtons != 0
+            || (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
+    }
+
+    /// Takes the starter guide away, to make room for the user's own outline.
+    func removeUntouchedGuide() {
+        let isUntouched = isUntouched
+        let guides = untouchedGuides
+        guard isUntouched || !guides.isEmpty else { return }
+        // Nothing in it is the user's, and undoing back to it would only
+        // add it to the outline that is about to arrive.
+        undoManager.removeAllActions()
+        typingRunID = nil
+        if isUntouched {
+            outline.replace(with: Outline())
+        } else {
+            for guide in guides { outline.delete(guide) }
+        }
+    }
+
     /// Brings changes from other devices into the outline. It is not an undo
     /// step, and undoing an earlier edit keeps what came in here.
-    func receive(_ records: [SyncRecord]) {
+    func receive(_ records: [SyncRecord]) async {
         guard !records.isEmpty else { return }
+        if records.count > 1_000 {
+            // A first download can take longer than a frame, so it is merged
+            // into a copy. That only counts if nothing was edited meanwhile.
+            for _ in 0..<3 {
+                let version = version
+                let start = (outline: outline, state: syncState ?? OutlineSyncState())
+                let merged = await Task.detached(priority: .userInitiated) {
+                    var (outline, state) = start
+                    let result = state.merge(records, into: &outline)
+                    return (outline, state, result)
+                }.value
+                // Cancelled when the account changed, and these are from the old one.
+                guard !Task.isCancelled else { return }
+                guard version == self.version else { continue }
+                let focus = focusProvider?()
+                outline = merged.0
+                syncState = merged.1
+                didReceive(merged.2, focus: focus)
+                return
+            }
+        }
         let focus = focusProvider?()
         var state = syncState ?? OutlineSyncState()
         // Only one copy may be left, or changing it would first copy it all.
         syncState = nil
         let result = state.merge(records, into: &outline)
         syncState = state
+        didReceive(result, focus: focus)
+    }
+
+    private func didReceive(_ result: OutlineMergeResult, focus: EditorFocus?) {
         syncVersion += 1
         version += 1
         scheduleSave()
@@ -575,7 +669,7 @@ final class OutlineStore {
         if let root = zoomRootID, outline[root] == nil {
             zoomRootID = nil
         }
-        onRestore?(focus)
+        onRemoteChange?(focus)
     }
 
     /// Saves before returning. For quitting, and for trying again after a
@@ -613,6 +707,7 @@ final class OutlineStore {
         reportedSaveVersion = version
         switch result {
         case .success(let backupFailure):
+            onSaved?()
             if saveError != nil {
                 saveError = nil
             }

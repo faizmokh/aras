@@ -49,11 +49,26 @@ extension Outline {
 }
 
 extension OutlineStore {
+    /// Whether the outline is still what a new user sees, with nothing in it
+    /// that is theirs.
+    var isUntouched: Bool { outline.readsLike(Outline.firstLaunch().outline) }
+
+    /// Guides at the top level that are just as they were made.
+    var untouchedGuides: [UUID] {
+        let (original, guide, _) = Outline.firstLaunch()
+        guard let title = original[guide]?.text else { return [] }
+        return outline.children(of: nil).filter {
+            $0.text == title && $0.note.isEmpty && !$0.isCompleted && outline.readsLike(original, under: $0.id, guide)
+        }.map(\.id)
+    }
+
     private static let guideKey = "GuideRow"
 
     /// Remembers which row is the guide, wherever it is moved and whatever it
     /// is renamed to.
     static func rememberGuide(_ id: UUID) {
+        // A test run must not change where the real outline has its guide.
+        guard !CloudSetup.isTestRun else { return }
         UserDefaults.standard.set(id.uuidString, forKey: guideKey)
     }
 

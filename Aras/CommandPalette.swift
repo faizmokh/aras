@@ -205,7 +205,8 @@ private struct PaletteItem: Identifiable {
         var line = AttributedString(source)
         for range in search?.ranges(in: source) ?? [] {
             if let found = Range(range, in: line) {
-                line[found].backgroundColor = Color.yellow.opacity(0.4)
+                // Heavier, not coloured, so a match does not compete with a tag.
+                line[found].inlinePresentationIntent = .stronglyEmphasized
             }
         }
         var markers = IndexSet()
@@ -272,6 +273,10 @@ struct CommandPalette: View {
     @Bindable var store: OutlineStore
     @FocusState private var isFocused: Bool
     @State private var selection = 0
+    /// Where the pointer was when the keyboard last chose. The selection
+    /// follows the pointer only once it has moved from there, so a list that
+    /// scrolls or changes under a still pointer does not take the selection.
+    @State private var restingPointer: NSPoint? = NSEvent.mouseLocation
 
     private var isMoving: Bool { !store.movingIDs.isEmpty }
 
@@ -300,7 +305,10 @@ struct CommandPalette: View {
         .background(.regularMaterial, in: Self.shape)
         .overlay(Self.shape.strokeBorder(.separator))
         .shadow(color: .black.opacity(0.22), radius: 24, y: 10)
-        .onChange(of: store.paletteQuery) { selection = 0 }
+        .onChange(of: store.paletteQuery) {
+            selection = 0
+            restingPointer = NSEvent.mouseLocation
+        }
         // The field cannot take the keyboard until it is in the window, which
         // is one turn of the run loop after it appears.
         .task {
@@ -334,18 +342,15 @@ struct CommandPalette: View {
                 .onExitCommand { store.closePalette() }
                 .onKeyPress(.downArrow) {
                     selection = min(selection + 1, max(items.count - 1, 0))
+                    restingPointer = NSEvent.mouseLocation
                     return .handled
                 }
                 .onKeyPress(.upArrow) {
                     selection = max(selection - 1, 0)
+                    restingPointer = NSEvent.mouseLocation
                     return .handled
                 }
-            Text("esc")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.separator))
+            Keycap("esc")
         }
         .font(.system(size: 16))
         .padding(.horizontal, 14)
@@ -370,6 +375,13 @@ struct CommandPalette: View {
                         }
                         line(item, isSelected: index == selection)
                             .id(item.id)
+                            .onContinuousHover { phase in
+                                guard case .active = phase, NSEvent.mouseLocation != restingPointer else { return }
+                                restingPointer = nil
+                                if selection != index {
+                                    selection = index
+                                }
+                            }
                     }
                 }
                 .padding(.vertical, 6)
@@ -407,16 +419,14 @@ struct CommandPalette: View {
                     .truncationMode(.head)
             }
             if !item.shortcut.isEmpty {
-                Text(item.shortcut)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                Keycap(item.shortcut)
             }
         }
         .font(.system(size: 13))
         .padding(.horizontal, 8)
         .frame(height: Self.rowHeight)
         .background(
-            isSelected ? Color.primary.opacity(0.09) : .clear,
+            isSelected ? Color.accentColor.opacity(0.14) : .clear,
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .padding(.horizontal, 6)
@@ -460,5 +470,23 @@ struct CommandPalette: View {
             store.closePalette()
             command.run(store)
         }
+    }
+}
+
+/// The keys of a shortcut, set in a key.
+struct Keycap: View {
+    let keys: String
+
+    init(_ keys: String) {
+        self.keys = keys
+    }
+
+    var body: some View {
+        Text(keys)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.separator))
     }
 }

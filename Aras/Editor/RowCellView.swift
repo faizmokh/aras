@@ -20,7 +20,8 @@ protocol RowCellDelegate: AnyObject {
     func rowCellDidClickBullet(_ cell: RowCellView)
     func rowCell(_ cell: RowCellView, didClickTag name: String)
     func rowCellDidClickCrumb(_ cell: RowCellView)
-    func rowCellTagNames(_ cell: RowCellView) -> [String]
+    /// Every tag in the outline with the number of rows that have it, most used first.
+    func rowCellTagNames(_ cell: RowCellView) -> [(name: String, count: Int)]
     /// Returns whether there were rows to paste.
     func rowCell(_ cell: RowCellView, pasteRowsFrom pasteboard: NSPasteboard) -> Bool
     /// A Shift-click in the text. Returns whether it selected rows.
@@ -44,7 +45,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
 
     private let disclosure = NSButton()
     private let bullet = BulletButton()
-    private let meta = NSTextField(labelWithString: "")
+    private let bulletDisc = BulletHoverDisc()
+    /// The tint of the bullet when the pointer is not on it.
+    private var bulletTint: NSColor?
+    private let meta = RowMetaView()
     /// Shown above the first row of a group in a flat list, such as "Overdue".
     private let sectionLabel = NSTextField(labelWithString: "")
     /// Where the row lives in the outline, shown above it in a flat list.
@@ -69,11 +73,31 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     /// Whether the row groups others further in.
     private var isParent = false
     private var depth = 0
+    /// The row above is this row's parent, so its guide starts here.
+    private var isFirstChild = false
+    /// The depth of the row below. A guide ends in this row when that row
+    /// is no deeper than the guide's level.
+    private var nextDepth = 0
     private var showsHalo = false
     /// Whether the row shows as part of a selection of whole rows.
     var isRowSelected = false {
         didSet {
             if isRowSelected != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+    /// Whether the row is the first or the last of a block of selected rows.
+    var startsSelection = false {
+        didSet {
+            if startsSelection != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+    var endsSelection = false {
+        didSet {
+            if endsSelection != oldValue {
                 needsDisplay = true
             }
         }
@@ -96,7 +120,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     }
     /// How much of the row's right end the note there takes up.
     var metaWidth: CGFloat {
-        meta.stringValue.isEmpty ? 0 : ceil(meta.intrinsicContentSize.width)
+        meta.meta.isEmpty ? 0 : ceil(meta.intrinsicContentSize.width)
     }
     var isDraggable: Bool {
         get { bullet.isDraggable }
@@ -112,13 +136,15 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         var node: OutlineNode
         var depth: Int
         var hasChildren: Bool
-        var meta: String
-        var metaIsUrgent: Bool
+        var meta: RowMeta
         var search: OutlineSearch
         var sectionTitle: String?
+        var sectionCount: Int?
         var crumb: String?
         var isNoteOpen: Bool
         var hasGapAbove: Bool
+        var isFirstChild: Bool
+        var nextDepth: Int
     }
 
     override init(frame frameRect: NSRect) {
@@ -134,7 +160,16 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             button.translatesAutoresizingMaskIntoConstraints = false
             addSubview(button)
         }
-        disclosure.contentTintColor = RowStyle.glyph
+        disclosure.contentTintColor = RowStyle.restingChevron
+        disclosure.setAccessibilityLabel("Collapse or expand")
+        bullet.wantsLayer = true
+        bulletDisc.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bulletDisc, positioned: .below, relativeTo: bullet)
+        bullet.onHover = { [weak self] isHovered in
+            guard let self else { return }
+            bulletDisc.setShown(isHovered)
+            bullet.contentTintColor = isHovered ? .labelColor : bulletTint
+        }
         bullet.onDrag = { [weak self] event in
             guard let self else { return }
             delegate?.rowCell(self, beginDragWith: event)
@@ -144,8 +179,6 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         rowTextView.keyHandler = self
         addSubview(rowTextView)
 
-        meta.font = RowStyle.metaFont
-        meta.textColor = RowStyle.secondaryText
         meta.translatesAutoresizingMaskIntoConstraints = false
         meta.setContentHuggingPriority(.required, for: .horizontal)
         meta.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -205,6 +238,11 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             disclosure.widthAnchor.constraint(equalToConstant: 16),
             bullet.leadingAnchor.constraint(equalTo: disclosure.trailingAnchor),
             bullet.widthAnchor.constraint(equalToConstant: 20),
+            bullet.heightAnchor.constraint(equalToConstant: 20),
+            bulletDisc.widthAnchor.constraint(equalToConstant: 20),
+            bulletDisc.heightAnchor.constraint(equalToConstant: 20),
+            bulletDisc.centerXAnchor.constraint(equalTo: bullet.centerXAnchor),
+            bulletDisc.centerYAnchor.constraint(equalTo: bullet.centerYAnchor),
             bullet.centerYAnchor.constraint(equalTo: disclosure.centerYAnchor),
             rowTextView.leadingAnchor.constraint(equalTo: bullet.trailingAnchor, constant: 4),
             rowTextView.trailingAnchor.constraint(equalTo: meta.leadingAnchor, constant: -12),
@@ -231,35 +269,55 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         node: OutlineNode,
         depth: Int,
         hasChildren: Bool,
-        meta text: String,
-        metaIsUrgent: Bool,
+        meta rowMeta: RowMeta,
         search: OutlineSearch = OutlineSearch(),
         sectionTitle: String? = nil,
+        sectionCount: Int? = nil,
+        sectionIsUrgent: Bool = false,
         crumb crumbText: String? = nil,
         isNoteOpen: Bool = false,
-        hasGapAbove: Bool = false
+        hasGapAbove: Bool = false,
+        isFirstChild: Bool = false,
+        nextDepth: Int = 0
     ) -> Bool {
         let wanted = Shown(
             node: node,
             depth: depth,
             hasChildren: hasChildren,
-            meta: text,
-            metaIsUrgent: metaIsUrgent,
+            meta: rowMeta,
             search: search,
             sectionTitle: sectionTitle,
+            sectionCount: sectionCount,
             crumb: crumbText,
             isNoteOpen: isNoteOpen,
-            hasGapAbove: hasGapAbove
+            hasGapAbove: hasGapAbove,
+            isFirstChild: isFirstChild,
+            nextDepth: nextDepth
         )
         guard wanted != shown else { return false }
         shown = wanted
-        sectionLabel.stringValue = sectionTitle ?? ""
-        sectionLabel.isHidden = sectionTitle == nil
-        crumb.attributedTitle = NSAttributedString(string: crumbText ?? "", attributes: [
-            .font: NSFont.systemFont(ofSize: 12),
-            .foregroundColor: RowStyle.secondaryText,
+        // The group's name, in the urgent colour for late work, then how many are left in it.
+        let title = NSMutableAttributedString(string: sectionTitle ?? "", attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: sectionIsUrgent ? RowStyle.urgentText : RowStyle.secondaryText,
         ])
-        crumb.isHidden = crumbText == nil
+        if let sectionCount, sectionTitle != nil {
+            title.append(NSAttributedString(string: "  \(sectionCount)", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                .foregroundColor: RowStyle.secondaryText,
+            ]))
+        }
+        sectionLabel.attributedStringValue = title
+        sectionLabel.isHidden = sectionTitle == nil
+        if nodeID != node.id {
+            isHovered = false
+        }
+        crumbTitle = crumbText ?? ""
+        showCrumb()
+        if crumb.isHidden != (crumbText == nil) {
+            crumb.isHidden = crumbText == nil
+            updateTrackingAreas()
+        }
         isHeading = depth == 0 && hasChildren
         isParent = depth > 0 && hasChildren
         extraTop = (sectionTitle == nil ? 0 : Self.sectionHeight) + (crumbText == nil ? 0 : Self.crumbHeight)
@@ -270,48 +328,73 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             flashBand?.removeFromSuperview()
             flashBand = nil
         }
+        let isSameRow = nodeID == node.id
+        var sweeps = false
+        if nodeID != node.id {
+            bullet.endHover()
+            endSweep()
+        } else if isCompleted != node.isCompleted, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // The check comes and goes softly when a task is ticked in place.
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.12
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            bullet.layer?.add(fade, forKey: "check")
+            if node.isCompleted {
+                landCheck()
+            }
+            sweeps = window != nil
+            endSweep()
+            // The line is drawn across first, and the text takes it over at the end.
+            isSweeping = sweeps && node.isCompleted
+        }
         nodeID = node.id
         self.search = search
         isCompleted = node.isCompleted
         self.depth = depth
+        self.isFirstChild = isFirstChild
+        self.nextDepth = nextDepth
         showsHalo = node.kind == .bullet && node.isCollapsed && hasChildren
-        meta.stringValue = text
-        meta.textColor = metaIsUrgent ? RowStyle.urgentText : RowStyle.secondaryText
+        meta.set(rowMeta, animated: isSameRow)
         updateInsets()
         needsDisplay = true
 
         if disclosure.isHidden == hasChildren {
             disclosure.isHidden = !hasChildren
+            updateTrackingAreas()
         }
         Self.set(symbol(node.isCollapsed ? "chevron.right" : "chevron.down", size: 9), tint: nil, on: disclosure)
+        if isSameRow, hasChildren, isCollapsed != node.isCollapsed {
+            turnChevron(isCollapsing: node.isCollapsed)
+        }
+        isCollapsed = node.isCollapsed
 
+        bullet.zoomsOnClick = node.kind == .bullet
         switch node.kind {
         case .bullet:
-            Self.set(
-                symbol("circle.fill", size: 5),
-                tint: node.isCollapsed && hasChildren ? .labelColor : RowStyle.glyph,
-                on: bullet
-            )
+            bulletTint = node.isCollapsed && hasChildren ? .labelColor : RowStyle.glyph
+            Self.set(symbol("circle.fill", size: 5), tint: bullet.isHovered ? .labelColor : bulletTint, on: bullet)
         case .task:
-            Self.set(
-                symbol(node.isCompleted ? "checkmark.circle.fill" : "circle", size: 14),
-                tint: node.isCompleted ? .controlAccentColor : RowStyle.glyph,
-                on: bullet
-            )
+            bulletTint = node.isCompleted ? .controlAccentColor : RowStyle.glyph
+            Self.set(symbol(node.isCompleted ? "checkmark.circle.fill" : "circle", size: 14), tint: bulletTint, on: bullet)
         }
 
         if rowTextView.string != node.text {
             rowTextView.string = node.text
         }
         restyle()
-        showNote(of: node, isOpen: isNoteOpen)
+        if sweeps {
+            sweep(isCompleting: node.isCompleted)
+        }
+        showNote(of: node, isOpen: isNoteOpen, animated: isSameRow)
         return true
     }
 
     /// Shows nothing for a row without a note, one line of a note that is
     /// closed, and all of one that is open.
-    private func showNote(of node: OutlineNode, isOpen: Bool) {
+    private func showNote(of node: OutlineNode, isOpen: Bool, animated: Bool) {
         let showsPreview = !isOpen && node.hasNote
+        let opens = isOpen && noteTextView?.isHidden != false
         if showsPreview {
             let line = search.preview(of: node.note)
             let text = NSMutableAttributedString(string: line)
@@ -330,6 +413,19 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             restyleNote()
         }
         noteTextView?.isHidden = !isOpen
+        if opens, let noteTextView {
+            // From the grey of the closed line to full ink.
+            if animated, node.hasNote, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                noteTextView.alphaValue = 0.66
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.12
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    noteTextView.animator().alphaValue = 1
+                }
+            } else {
+                noteTextView.alphaValue = 1
+            }
+        }
         textBottom?.constant = -RowStyle.bottomPadding
             - (showsPreview ? Self.noteGap + RowStyle.noteLineHeight : 0)
         // Never both at once, which could not be satisfied.
@@ -340,6 +436,65 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             noteBottom?.isActive = false
             textBottom?.isActive = true
         }
+    }
+
+    // MARK: Path
+
+    private var crumbTitle = ""
+    /// The path over a task in Today, and the arrow of a row with children,
+    /// stay faint until the pointer is on the row.
+    private var isHovered = false {
+        didSet {
+            if isHovered != oldValue {
+                showCrumb()
+                showChevron()
+            }
+        }
+    }
+
+    private func showChevron() {
+        let tint = isHovered ? RowStyle.glyph : RowStyle.restingChevron
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window != nil else {
+            disclosure.contentTintColor = tint
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            disclosure.animator().contentTintColor = tint
+        }
+    }
+    private var hoverArea: NSTrackingArea?
+
+    private func showCrumb() {
+        crumb.attributedTitle = NSAttributedString(string: crumbTitle, attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: isHovered ? RowStyle.secondaryText : RowStyle.faintText,
+        ])
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea {
+            removeTrackingArea(hoverArea)
+            self.hoverArea = nil
+        }
+        guard !crumb.isHidden || !disclosure.isHidden else {
+            isHovered = false
+            return
+        }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
     }
 
     private func makeNoteTextView() -> RowTextView {
@@ -392,8 +547,113 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             showsMarkers: rowTextView.showsMarkers,
             highlights: search.ranges(in: storage.string)
         )
+        if isSweeping {
+            storage.removeAttribute(.strikethroughStyle, range: NSRange(location: 0, length: storage.length))
+        }
         rowTextView.typingAttributes = RowStyle.baseAttributes(isCompleted: isCompleted, emphasis: emphasis)
         rowTextView.invalidateIntrinsicContentSize()
+    }
+
+    // MARK: Folding
+
+    private var isCollapsed = false
+
+    /// The arrow turns a quarter from where it pointed.
+    private func turnChevron(isCollapsing: Bool) {
+        guard let layer = disclosure.layer, window != nil,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let center = CGPoint(x: disclosure.bounds.midX, y: disclosure.bounds.midY)
+        var from = CATransform3DMakeTranslation(center.x, center.y, 0)
+        // A layer turns the other way in a view that counts from the top.
+        let quarter = CGFloat.pi / 2 * (disclosure.isFlipped ? 1 : -1)
+        from = CATransform3DRotate(from, isCollapsing ? quarter : -quarter, 0, 0, 1)
+        from = CATransform3DTranslate(from, -center.x, -center.y, 0)
+        let turn = CABasicAnimation(keyPath: "transform")
+        turn.fromValue = from
+        turn.toValue = CATransform3DIdentity
+        turn.duration = 0.16
+        turn.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(turn, forKey: "turn")
+    }
+
+    // MARK: Completing
+
+    /// True while the line through a task just completed is still being drawn.
+    private var isSweeping = false
+    private var sweepLayer: CAShapeLayer?
+
+    /// The check lands a little large and settles.
+    private func landCheck() {
+        guard let layer = bullet.layer else { return }
+        let center = CGPoint(x: bullet.bounds.midX, y: bullet.bounds.midY)
+        func scaled(_ scale: CGFloat) -> CATransform3D {
+            var transform = CATransform3DMakeTranslation(center.x, center.y, 0)
+            transform = CATransform3DScale(transform, scale, scale, 1)
+            return CATransform3DTranslate(transform, -center.x, -center.y, 0)
+        }
+        let land = CAKeyframeAnimation(keyPath: "transform")
+        land.values = [scaled(0.7), scaled(1.1), scaled(1)]
+        land.keyTimes = [0, 0.6, 1]
+        land.duration = 0.18
+        land.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+        layer.add(land, forKey: "land")
+    }
+
+    /// Draws the line through the words from left to right as a task is
+    /// completed, and takes it back the same way when it is not.
+    private func sweep(isCompleting: Bool) {
+        guard let layer, let font = rowTextView.typingAttributes[.font] as? NSFont else {
+            isSweeping = false
+            return
+        }
+        let duration = 0.22
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = duration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        rowTextView.layer?.add(fade, forKey: "completed")
+
+        // Where the text's own line is: through the middle of the small letters.
+        let drop = (font.ascender + font.descender) / 2 - font.xHeight / 2
+        let path = CGMutablePath()
+        for rect in rowTextView.lineRects() {
+            let y = rect.midY + (rowTextView.isFlipped ? -drop : drop)
+            path.move(to: convert(NSPoint(x: rect.minX, y: y), from: rowTextView))
+            path.addLine(to: convert(NSPoint(x: rect.maxX, y: y), from: rowTextView))
+        }
+        let line = CAShapeLayer()
+        line.frame = bounds
+        line.path = path
+        line.fillColor = nil
+        line.lineWidth = 1
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            line.strokeColor = RowStyle.completedText.cgColor
+        }
+        line.strokeEnd = isCompleting ? 1 : 0
+        layer.addSublayer(line)
+        sweepLayer = line
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak line] in
+            guard let self, let line, self.sweepLayer === line else { return }
+            self.endSweep()
+        }
+        let draw = CABasicAnimation(keyPath: "strokeEnd")
+        draw.fromValue = isCompleting ? 0 : 1
+        draw.toValue = isCompleting ? 1 : 0
+        draw.duration = duration
+        draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        line.add(draw, forKey: "draw")
+        CATransaction.commit()
+    }
+
+    private func endSweep() {
+        sweepLayer?.removeFromSuperlayer()
+        sweepLayer = nil
+        if isSweeping {
+            isSweeping = false
+            restyle()
+        }
     }
 
     // MARK: Column, guides and halo
@@ -480,9 +740,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             // Rows touch, so the bands join into one block.
             NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
             let inset = columnInset
-            NSRect(
+            let band = NSRect(
                 x: inset + 8, y: 0, width: bounds.width - 2 * inset - 16, height: bounds.height - extraTop
-            ).fill()
+            )
+            Self.band(band, topRadius: startsSelection ? 6 : 0, bottomRadius: endsSelection ? 6 : 0).fill()
         }
 
         if isDropParent {
@@ -496,7 +757,23 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         RowStyle.guide.setFill()
         for level in 0..<depth {
             let x = floor(bulletCenter(depth: level))
-            NSRect(x: x, y: 0, width: 1, height: bounds.height).fill()
+            let isNearest = level == depth - 1
+            // A guide starts a little under its bullet and stops short of
+            // the row that ends it, so it reads as belonging to its rows.
+            let starts = isNearest && isFirstChild
+            let ends = nextDepth <= level
+            let top = bounds.height - extraTop - (starts ? 3 : 0)
+            let bottom: CGFloat = ends ? min(7, max(0, top - 1)) : 0
+            if isNearest, !disclosure.isHidden {
+                // The nearest guide runs right beside this row's arrow, so it
+                // breaks there and leaves the arrow room.
+                let arrow = bounds.height - Self.firstLineCenter - extraTop
+                let gap: CGFloat = 8
+                Self.guide(x: x, from: arrow + gap, to: top, roundsStart: true, roundsEnd: starts)
+                Self.guide(x: x, from: bottom, to: arrow - gap, roundsStart: ends, roundsEnd: true)
+            } else {
+                Self.guide(x: x, from: bottom, to: top, roundsStart: ends, roundsEnd: starts)
+            }
         }
 
         if !sectionLabel.isHidden {
@@ -513,6 +790,38 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             NSColor.quaternaryLabelColor.setFill()
             NSBezierPath(ovalIn: NSRect(x: center.x - 8, y: center.y - 8, width: 16, height: 16)).fill()
         }
+    }
+
+    /// A stretch of indent guide from `from` up to `to`. An end that is not
+    /// met by the guide of the next row is rounded.
+    private static func guide(x: CGFloat, from: CGFloat, to: CGFloat, roundsStart: Bool, roundsEnd: Bool) {
+        guard to > from else { return }
+        let rect = NSRect(x: x, y: from, width: 1, height: to - from)
+        guard (roundsStart || roundsEnd), rect.height >= 1 else { return rect.fill() }
+        let low = roundsStart ? 0.5 : 0, high = roundsEnd ? 0.5 : 0
+        NSRect(x: x, y: from + low, width: 1, height: max(0, rect.height - low - high)).fill()
+        if roundsStart { NSBezierPath(ovalIn: NSRect(x: x, y: from, width: 1, height: 1)).fill() }
+        if roundsEnd { NSBezierPath(ovalIn: NSRect(x: x, y: to - 1, width: 1, height: 1)).fill() }
+    }
+
+    /// A band with its upper and lower corners rounded apart. The view's y axis points up.
+    private static func band(_ rect: NSRect, topRadius: CGFloat, bottomRadius: CGFloat) -> NSBezierPath {
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: rect.minX, y: rect.midY))
+        path.appendArc(
+            from: NSPoint(x: rect.minX, y: rect.maxY), to: NSPoint(x: rect.midX, y: rect.maxY), radius: topRadius
+        )
+        path.appendArc(
+            from: NSPoint(x: rect.maxX, y: rect.maxY), to: NSPoint(x: rect.maxX, y: rect.midY), radius: topRadius
+        )
+        path.appendArc(
+            from: NSPoint(x: rect.maxX, y: rect.minY), to: NSPoint(x: rect.midX, y: rect.minY), radius: bottomRadius
+        )
+        path.appendArc(
+            from: NSPoint(x: rect.minX, y: rect.minY), to: NSPoint(x: rect.minX, y: rect.midY), radius: bottomRadius
+        )
+        path.close()
+        return path
     }
 
     private static var symbols: [String: NSImage] = [:]
@@ -618,7 +927,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         delegate?.rowCell(self, didClickTag: name)
     }
 
-    func rowTextViewTagNames(_ view: RowTextView) -> [String] {
+    func rowTextViewTagNames(_ view: RowTextView) -> [(name: String, count: Int)] {
         delegate?.rowCellTagNames(self) ?? []
     }
 }
@@ -633,6 +942,50 @@ private final class NotePreviewField: NSTextField {
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .iBeam)
+    }
+
+    override var attributedStringValue: NSAttributedString {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let text = attributedStringValue
+        // The same chip a tag has in a row.
+        if text.string.contains("#") {
+            NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+            for tag in OutlineTags.tags(in: text.string) {
+                fill(behind: tag.range, reach: 3, radius: nil)
+            }
+        }
+        RowStyle.matchFill.setFill()
+        text.enumerateAttribute(RowStyle.searchMatch, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+            if value != nil {
+                fill(behind: range, reach: 0, radius: 3)
+            }
+        }
+        super.draw(dirtyRect)
+    }
+
+    /// Fills behind part of the line, as a capsule if no radius is given.
+    /// A part the line cuts off gets nothing.
+    private func fill(behind range: NSRange, reach: CGFloat, radius: CGFloat?) {
+        guard let cell else { return }
+        let text = attributedStringValue
+        let title = cell.titleRect(forBounds: bounds)
+        // A label keeps its text this far from the edge of its cell.
+        let padding: CGFloat = 2
+        let height = min(RowStyle.noteLineHeight, title.height)
+        let before = text.attributedSubstring(from: NSRange(location: 0, length: range.location)).size().width
+        let width = text.attributedSubstring(from: range).size().width
+        let back = NSRect(
+            x: title.minX + padding + before - reach,
+            y: title.midY - height / 2 + 1,
+            width: width + reach * 2,
+            height: height - 2
+        )
+        guard back.maxX <= bounds.maxX else { return }
+        let radius = radius ?? back.height / 2
+        NSBezierPath(roundedRect: back, xRadius: radius, yRadius: radius).fill()
     }
 
     override func accessibilityPerformPress() -> Bool {

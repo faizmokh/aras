@@ -49,8 +49,8 @@ protocol RowTextViewKeyHandling: AnyObject {
     func rowTextViewDidToggleMarkers(_ view: RowTextView)
     /// A click on a `#tag`. `name` has no `#`.
     func rowTextView(_ view: RowTextView, didClickTag name: String)
-    /// Every tag in the outline without its `#`, most used first.
-    func rowTextViewTagNames(_ view: RowTextView) -> [String]
+    /// Every tag in the outline without its `#`, with the number of rows that have it, most used first.
+    func rowTextViewTagNames(_ view: RowTextView) -> [(name: String, count: Int)]
 }
 
 /// The text of one bullet, or its note. A TextKit 2 text view that grows to fit its content
@@ -131,8 +131,10 @@ final class RowTextView: NSTextView {
         let length = (string as NSString).length
         let grew = length > lengthBeforeChange
         lengthBeforeChange = length
-        if grew, !isInsertingCompletion, let range = tagCompletionRange(), !tagCompletions(for: range).isEmpty {
-            complete(nil)
+        if grew, !isInsertingCompletion, let range = tagCompletionRange() {
+            offerCompletions(for: range)
+        } else {
+            endCompletion()
         }
     }
 
@@ -189,6 +191,7 @@ final class RowTextView: NSTextView {
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
         if resigned {
+            endCompletion()
             cancelShowingMarkers()
             showsMarkers = false
             keyHandler?.rowTextViewDidBlur(self)
@@ -284,9 +287,213 @@ final class RowTextView: NSTextView {
     }
 
     private func tagCompletions(for range: NSRange) -> [String] {
+        completionItems(for: range).map { "#" + $0.name }
+    }
+
+    /// The tags that finish the one in `range`, most used first.
+    private func completionItems(for range: NSRange) -> [TagCompletionList.Item] {
         let typed = String((string as NSString).substring(with: range).dropFirst())
-        let names = keyHandler?.rowTextViewTagNames(self) ?? []
-        return OutlineTags.completions(for: typed, among: names).map { "#" + $0 }
+        let tags = keyHandler?.rowTextViewTagNames(self) ?? []
+        let counts = Dictionary(tags.map { ($0.name, $0.count) }, uniquingKeysWith: { first, _ in first })
+        return OutlineTags.completions(for: typed, among: tags.map(\.name), limit: 6)
+            .map { TagCompletionList.Item(name: $0, count: counts[$0] ?? 0) }
+    }
+
+    // MARK: Tag completion
+
+    /// A tag being typed that existing tags could finish. The first of them is
+    /// written ahead of the caret as a ghost, and all of them are listed under it.
+    private struct Completion {
+        var range: NSRange
+        var items: [TagCompletionList.Item]
+        var selected = 0
+        /// Whether an arrow key chose the tag. Until then Return keeps its own
+        /// meaning, so a new tag that starts like an old one is never overridden.
+        var isPicked = false
+    }
+
+    private var completion: Completion? {
+        didSet { needsDisplay = true }
+    }
+    private var completionList: TagCompletionList?
+    private var listDelay: DispatchWorkItem?
+    private var scrollObserver: NSObjectProtocol?
+
+    private func offerCompletions(for range: NSRange) {
+        // Not in the middle of a word, where the rest of it would count as a tag of its own.
+        let text = string as NSString
+        let end = NSMaxRange(range)
+        if end < text.length, Unicode.Scalar(text.character(at: end)).map(Self.tagCharacters.contains) == true {
+            return endCompletion()
+        }
+        let items = completionItems(for: range)
+        guard !items.isEmpty else { return endCompletion() }
+        let wasOffering = completion != nil
+        completion = Completion(range: range, items: items)
+        if completionList?.isShown == true {
+            showCompletionList()
+        } else if !wasOffering {
+            // A quick Tab takes the ghost before the list ever shows.
+            let delay = DispatchWorkItem { [weak self] in self?.showCompletionList() }
+            listDelay = delay
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: delay)
+            if let clipView = outlineScrollView?.contentView {
+                clipView.postsBoundsChangedNotifications = true
+                scrollObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.endCompletion() }
+                }
+            }
+        }
+    }
+
+    /// The scroll view the row scrolls in, which is not the text view's own.
+    private var outlineScrollView: NSScrollView? {
+        var view = superview
+        while let current = view {
+            if let scrollView = current as? NSScrollView, scrollView.documentView !== self {
+                return scrollView
+            }
+            view = current.superview
+        }
+        return nil
+    }
+
+    private func showCompletionList() {
+        guard let completion, let window, let frame = segmentFrame(of: completion.range) else { return }
+        let list = completionList ?? TagCompletionList()
+        completionList = list
+        list.onPick = { [weak self] index in self?.acceptCompletion(at: index) }
+        list.update(items: completion.items, selected: completion.selected, typed: completion.range.length - 1)
+        // Under the line, with the "#" of each name under the one typed.
+        let corner = convert(NSPoint(x: frame.minX - 12, y: frame.maxY + 4), to: nil)
+        list.show(at: window.convertPoint(toScreen: corner), over: window)
+    }
+
+    func endCompletion() {
+        listDelay?.cancel()
+        listDelay = nil
+        if let scrollObserver {
+            NotificationCenter.default.removeObserver(scrollObserver)
+            self.scrollObserver = nil
+        }
+        completionList?.hide()
+        if completion != nil {
+            completion = nil
+        }
+    }
+
+    private func acceptCompletion(at index: Int? = nil) {
+        guard let completion, completion.items.indices.contains(index ?? completion.selected) else { return }
+        let name = completion.items[index ?? completion.selected].name
+        endCompletion()
+        isInsertingCompletion = true
+        defer { isInsertingCompletion = false }
+        insertText("#" + name, replacementRange: completion.range)
+    }
+
+    /// The keys that belong to the tag on offer. Returns whether the key was one.
+    private func handleCompletionKey(_ event: NSEvent) -> Bool {
+        guard var current = completion, !hasMarkedText() else { return false }
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty else { return false }
+        switch event.keyCode {
+        case 125, 126:
+            let step = event.keyCode == 125 ? 1 : -1
+            // Before the list shows, the first arrow picks the tag that is already ghosted.
+            if current.isPicked || completionList?.isShown == true {
+                current.selected = (current.selected + step + current.items.count) % current.items.count
+            }
+            current.isPicked = true
+            completion = current
+            listDelay?.cancel()
+            showCompletionList()
+            return true
+        case 48:
+            acceptCompletion()
+            return true
+        case 124:
+            guard ghost != nil else { return false }
+            acceptCompletion()
+            return true
+        case 36, 76:
+            guard current.isPicked else {
+                endCompletion()
+                return false
+            }
+            acceptCompletion()
+            return true
+        case 53:
+            endCompletion()
+            return true
+        default:
+            return false
+        }
+    }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        // Typing moves the caret too, but leaves it in the same tag.
+        if let completion, tagCompletionRange()?.location != completion.range.location {
+            endCompletion()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            endCompletion()
+        }
+    }
+
+    /// Where `range` is drawn, in the view. The last line of it, if it wraps.
+    private func segmentFrame(of range: NSRange) -> NSRect? {
+        guard let layoutManager = textLayoutManager,
+              let from = layoutManager.location(layoutManager.documentRange.location, offsetBy: range.location),
+              let to = layoutManager.location(from, offsetBy: range.length),
+              let textRange = NSTextRange(location: from, end: to) else { return nil }
+        var found: NSRect?
+        layoutManager.enumerateTextSegments(in: textRange, type: .standard) { _, frame, _, _ in
+            found = frame
+            return true
+        }
+        return found?.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    }
+
+    /// The rest of the tag on offer and where it starts, when nothing follows
+    /// the caret on its line that the ghost would cover.
+    private var ghost: (text: String, frame: NSRect)? {
+        guard let completion, completion.items.indices.contains(completion.selected) else { return nil }
+        let text = string as NSString
+        let end = NSMaxRange(completion.range)
+        guard end == text.length || text.character(at: end) == 10 else { return nil }
+        let rest = String(completion.items[completion.selected].name.dropFirst(completion.range.length - 1))
+        guard !rest.isEmpty, let frame = segmentFrame(of: completion.range) else { return nil }
+        return (rest, frame)
+    }
+
+    private func drawGhost() {
+        guard let ghost else { return }
+        var attributes = typingAttributes
+        attributes[.foregroundColor] = NSColor.labelColor.withAlphaComponent(0.36)
+        attributes[.strikethroughStyle] = nil
+        attributes[.backgroundColor] = nil
+        let rest = NSAttributedString(string: ghost.text, attributes: attributes)
+        rest.draw(at: NSPoint(x: ghost.frame.maxX, y: ghost.frame.minY))
+
+        // The key that takes it.
+        let key = NSAttributedString(string: "⇥", attributes: [
+            .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        let keySize = key.size()
+        let cap = NSRect(
+            x: ghost.frame.maxX + ceil(rest.size().width) + 6, y: ghost.frame.midY - 8, width: keySize.width + 10, height: 16
+        )
+        guard cap.maxX <= bounds.maxX else { return }
+        let outline = NSBezierPath(roundedRect: cap.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
+        NSColor.separatorColor.setStroke()
+        outline.stroke()
+        key.draw(at: NSPoint(x: cap.midX - keySize.width / 2, y: cap.midY - keySize.height / 2))
     }
 
     override var rangeForUserCompletion: NSRange {
@@ -320,6 +527,7 @@ final class RowTextView: NSTextView {
     /// A plain click on a tag filters by it, and one on a link opens it,
     /// instead of placing the caret.
     override func mouseDown(with event: NSEvent) {
+        endCompletion()
         cancelShowingMarkers()
         defer { showMarkersAfterClick() }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
@@ -404,7 +612,128 @@ final class RowTextView: NSTextView {
         return nil
     }
 
+    // MARK: Tag chips
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawCodeBackgrounds()
+        drawTagChips()
+        drawSearchMatches()
+        super.draw(dirtyRect)
+        drawGhost()
+    }
+
+    /// A tinted chip behind each tag, which says it can be clicked. It reaches
+    /// a little into the space on each side, so the text does not move for it.
+    private func drawTagChips() {
+        guard string.contains("#"), let layoutManager = textLayoutManager else { return }
+        let start = layoutManager.documentRange.location
+        let origin = textContainerOrigin
+        for tag in OutlineTags.tags(in: string) {
+            // Deeper under the pointer, to say a click filters by it.
+            NSColor.controlAccentColor.withAlphaComponent(tag.range.location == hoveredTag ? 0.18 : 0.12).setFill()
+            guard let from = layoutManager.location(start, offsetBy: tag.range.location),
+                  let to = layoutManager.location(from, offsetBy: tag.range.length),
+                  let range = NSTextRange(location: from, end: to) else { continue }
+            layoutManager.enumerateTextSegments(in: range, type: .standard) { _, frame, _, _ in
+                let chip = frame.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -3, dy: 1)
+                NSBezierPath(roundedRect: chip, xRadius: chip.height / 2, yRadius: chip.height / 2).fill()
+                return true
+            }
+        }
+    }
+
+    /// Where the text of each line is, for a line drawn through it.
+    func lineRects() -> [NSRect] {
+        guard let layoutManager = textLayoutManager else { return [] }
+        let origin = textContainerOrigin
+        var rects: [NSRect] = []
+        layoutManager.ensureLayout(for: layoutManager.documentRange)
+        layoutManager.enumerateTextSegments(in: layoutManager.documentRange, type: .standard) { _, frame, _, _ in
+            if frame.width > 0 {
+                rects.append(frame.offsetBy(dx: origin.x, dy: origin.y))
+            }
+            return true
+        }
+        return rects
+    }
+
+    /// The highlight behind text a search matched, with rounded corners.
+    private func drawSearchMatches() {
+        guard let storage = textStorage, let layoutManager = textLayoutManager else { return }
+        let start = layoutManager.documentRange.location
+        let origin = textContainerOrigin
+        RowStyle.matchFill.setFill()
+        storage.enumerateAttribute(RowStyle.searchMatch, in: NSRange(location: 0, length: storage.length)) { value, matched, _ in
+            guard value != nil,
+                  let from = layoutManager.location(start, offsetBy: matched.location),
+                  let to = layoutManager.location(from, offsetBy: matched.length),
+                  let range = NSTextRange(location: from, end: to) else { return }
+            layoutManager.enumerateTextSegments(in: range, type: .standard) { _, frame, _, _ in
+                let back = frame.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: 0, dy: 1)
+                NSBezierPath(roundedRect: back, xRadius: 3, yRadius: 3).fill()
+                return true
+            }
+        }
+    }
+
+    /// A tinted background behind inline code. With the markers hidden it
+    /// fills the room they leave on each side.
+    private func drawCodeBackgrounds() {
+        guard string.contains("`"), let layoutManager = textLayoutManager else { return }
+        let start = layoutManager.documentRange.location
+        let origin = textContainerOrigin
+        RowStyle.chip.setFill()
+        for span in InlineMarkdown.spans(in: string) where span.style == .code {
+            let covered = showsMarkers ? span.range : span.content
+            guard let from = layoutManager.location(start, offsetBy: covered.location),
+                  let to = layoutManager.location(from, offsetBy: covered.length),
+                  let range = NSTextRange(location: from, end: to) else { continue }
+            let reach = showsMarkers ? 2 : RowStyle.codePadding
+            layoutManager.enumerateTextSegments(in: range, type: .standard) { _, frame, _, _ in
+                let back = frame.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -reach, dy: 2)
+                NSBezierPath(roundedRect: back, xRadius: 3, yRadius: 3).fill()
+                return true
+            }
+        }
+    }
+
+    /// Where the tag under the pointer starts.
+    private var hoveredTag: Int? {
+        didSet {
+            if hoveredTag != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+    private var tagHoverArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tagHoverArea {
+            removeTrackingArea(tagHoverArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self
+        )
+        addTrackingArea(area)
+        tagHoverArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        hoveredTag = tagMatch(at: convert(event.locationInWindow, from: nil))?.location
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        hoveredTag = nil
+    }
+
     private func tag(at point: NSPoint) -> String? {
+        tagMatch(at: point)?.name
+    }
+
+    private func tagMatch(at point: NSPoint) -> (name: String, location: Int)? {
         guard let window, string.contains("#") else { return nil }
         let index = characterIndexForInsertion(at: point)
         for tag in OutlineTags.tags(in: string)
@@ -414,7 +743,7 @@ final class RowTextView: NSTextView {
             guard onScreen.width > 0 else { continue }
             let rect = convert(window.convertFromScreen(onScreen), from: nil)
             if rect.insetBy(dx: -1, dy: -2).contains(point) {
-                return tag.name
+                return (tag.name, tag.range.location)
             }
         }
         return nil
@@ -430,6 +759,9 @@ final class RowTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if handleCompletionKey(event) {
+            return
+        }
         showMarkersIfFocused()
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         var command: RowCommand?

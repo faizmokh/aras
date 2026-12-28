@@ -19,7 +19,7 @@ enum RowStyle {
     static let bottomPadding = rowHeight - lineHeight - topPadding
     /// The room above a top-level row that groups others, and above the row
     /// after its group, which sets the groups apart.
-    static let groupGap: CGFloat = 14
+    static let groupGap: CGFloat = 16
     /// The outline stays this wide and centres itself in a wider window.
     static let columnWidth: CGFloat = 640
 
@@ -50,13 +50,29 @@ enum RowStyle {
     // MARK: Colours
 
     /// Notes, dates and counts. `secondaryLabelColor` is too faint for text this small.
-    static let secondaryText = ink(light: 0.62, dark: 0.66)
+    static let secondaryText = ink(light: 0.66, dark: 0.66)
+    /// Text that waits for the pointer, such as the path over a task in Today.
+    /// Marks text a search matched.
+    static let searchMatch = NSAttributedString.Key("ArasSearchMatch")
+    static let matchFill = NSColor.systemYellow.withAlphaComponent(0.4)
+    /// A disclosure arrow at rest. It reaches `glyph` with the pointer on its row.
+    static let restingChevron = ink(light: 0.3, dark: 0.3)
+    static let faintText = ink(light: 0.5, dark: 0.5)
     /// A task that is done.
     static let completedText = ink(light: 0.55, dark: 0.5)
     /// Bullets, empty checkboxes and disclosure arrows.
     static let glyph = ink(light: 0.45, dark: 0.45)
     /// The indent guides, which only have to be findable.
     static let guide = ink(light: 0.07, dark: 0.08)
+    /// Behind a count or a date that is not pressing.
+    static let chip = ink(light: 0.06, dark: 0.1)
+    /// The part of a progress ring still to do.
+    static let track = ink(light: 0.13, dark: 0.18)
+    /// Small text in the accent colour, which alone is too light on a white page.
+    static let accentText = NSColor(name: nil) { appearance in
+        let accent = NSColor.controlAccentColor
+        return accent.blended(withFraction: 0.25, of: isDark(appearance) ? .white : .black) ?? accent
+    }
     /// A date that is due. `systemOrange` cannot be read on a white page.
     static let urgentText = NSColor(name: nil) { appearance in
         isDark(appearance) ? .systemOrange : NSColor(srgbRed: 0.72, green: 0.31, blue: 0, alpha: 1)
@@ -197,27 +213,40 @@ enum RowStyle {
             }
         }
         for range in highlights where NSMaxRange(range) <= storage.length {
-            storage.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.4), range: range)
+            // Drawn by the view, which rounds it. A background attribute cannot be.
+            storage.addAttribute(searchMatch, value: true, range: range)
         }
     }
 
     /// Leaves the markers in the text, so places in it mean the same whether
-    /// they show or not, but too small to see. A link keeps its markers, since
-    /// they are the only sign of where it leads, and a tag keeps its "#".
+    /// they show or not, but too small to see. A link shows only its title,
+    /// and its address comes back with the markers of the row being edited.
+    /// One that leads nowhere keeps its markers, and a tag keeps its "#".
     private static func hideMarkers(of span: InlineMarkdown.Span, in storage: NSMutableAttributedString) {
+        var attributes: [NSAttributedString.Key: Any] = [.font: hiddenFont, .foregroundColor: NSColor.clear]
         switch span.style {
-        case .link, .tag:
+        case .tag:
             return
-        case .bold, .italic, .code, .strikethrough:
-            let end = NSMaxRange(span.content)
-            for marker in [
-                NSRange(location: span.range.location, length: span.content.location - span.range.location),
-                NSRange(location: end, length: NSMaxRange(span.range) - end),
-            ] {
-                storage.addAttributes([.font: hiddenFont, .foregroundColor: NSColor.clear], range: marker)
-            }
+        case .link:
+            guard span.url != nil else { return }
+            attributes[.underlineStyle] = 0
+        case .code:
+            // Room on each side for the background the text view draws.
+            attributes[.kern] = codePadding
+        case .bold, .italic, .strikethrough:
+            break
+        }
+        let end = NSMaxRange(span.content)
+        for marker in [
+            NSRange(location: span.range.location, length: span.content.location - span.range.location),
+            NSRange(location: end, length: NSMaxRange(span.range) - end),
+        ] where marker.length > 0 {
+            storage.addAttributes(attributes, range: marker)
         }
     }
+
+    /// How far the background of inline code reaches past its text on each side.
+    static let codePadding: CGFloat = 4
 
     private static let hiddenFont = NSFont.systemFont(ofSize: 0.01)
 

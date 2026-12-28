@@ -3,17 +3,28 @@ import SwiftUI
 
 @main
 struct ArasApp: App {
-    @State private var store = OutlineStore()
+    @State private var store: OutlineStore
+    @State private var sync: CloudSync
+
+    init() {
+        let store = OutlineStore()
+        _store = State(initialValue: store)
+        let sync = CloudSync(store: store)
+        _sync = State(initialValue: sync)
+        #if DEBUG
+        TestDriver.start(store: store, sync: sync)
+        #endif
+    }
 
     var body: some Scene {
         Window("Aras", id: "main") {
-            ContentView(store: store)
+            ContentView(store: store, sync: sync)
         }
         // Tall enough for a new user to see the whole guide and the row under it.
         .defaultSize(width: 860, height: 720)
         .windowToolbarStyle(.unifiedCompact)
         .commands {
-            OutlineCommands(store: store)
+            OutlineCommands(store: store, sync: sync)
         }
     }
 }
@@ -22,8 +33,19 @@ struct ArasApp: App {
 /// list is flat, so the items that change structure are off while it shows.
 private struct OutlineCommands: Commands {
     let store: OutlineStore
+    let sync: CloudSync
 
     var body: some Commands {
+        CommandGroup(after: .appSettings) {
+            Toggle("Sync with iCloud", isOn: Binding(
+                get: { sync.isOn },
+                set: { $0 ? sync.turnOn() : sync.turnOff() }
+            ))
+            .disabled(sync.status == .unavailable || store.isSavingBlocked)
+            Button("Sync Now") { sync.syncNow() }
+                .disabled(!sync.isOn)
+        }
+
         CommandGroup(after: .saveItem) {
             Button("Import…") { store.chooseImport() }
                 .keyboardShortcut("i", modifiers: [.command, .shift])

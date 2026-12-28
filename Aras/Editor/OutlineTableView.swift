@@ -123,10 +123,19 @@ final class OutlineTableView: NSTableView {
         dropLine.label = label
         // At the very top or bottom the label has to stay inside the table.
         let top = min(max(y - DropLineView.height / 2, 0), max(bounds.height - DropLineView.height, 0))
-        dropLine.lineY = min(max(y - top, 3), DropLineView.height - 3)
-        dropLine.frame = NSRect(x: x - 3, y: top, width: max(end - x + 3, 80), height: DropLineView.height)
+        dropLine.lineY = min(max(y - top, 4), DropLineView.height - 4)
+        let frame = NSRect(x: x - 4, y: top, width: max(end - x + 4, 80), height: DropLineView.height)
         if dropLine.superview == nil {
+            dropLine.frame = frame
             addSubview(dropLine)
+        } else if dropLine.frame != frame {
+            // It glides from one place to the next.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.08
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                context.allowsImplicitAnimation = true
+                dropLine.animator().frame = frame
+            }
         }
     }
 
@@ -156,7 +165,7 @@ final class OutlineTableView: NSTableView {
     }
 }
 
-/// A line with a dot at its start, at the level the rows would have, and at
+/// A line with a ring at its start, at the level the rows would have, and at
 /// its end the name of the row they would go under.
 private final class DropLineView: NSView {
     static let height: CGFloat = 20
@@ -184,8 +193,11 @@ private final class DropLineView: NSView {
         let tag = NSRect(x: bounds.width - width, y: 1, width: width, height: bounds.height - 2)
 
         NSColor.controlAccentColor.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 0, y: lineY - 3, width: 6, height: 6)).fill()
-        NSRect(x: 5, y: lineY - 1, width: tag.minX - 4, height: 2).fill()
+        NSColor.controlAccentColor.setStroke()
+        let ring = NSBezierPath(ovalIn: NSRect(x: 1, y: lineY - 3, width: 6, height: 6))
+        ring.lineWidth = 2
+        ring.stroke()
+        NSRect(x: 8, y: lineY - 1, width: tag.minX - 7, height: 2).fill()
         NSBezierPath(roundedRect: tag, xRadius: 5, yRadius: 5).fill()
         text.draw(in: NSRect(x: tag.minX + 7, y: tag.midY - side.height / 2, width: width - 14, height: side.height))
     }
@@ -198,19 +210,57 @@ private final class DropLineView: NSView {
 /// A row's bullet or checkbox. A click does its action, and a drag moves the row.
 final class BulletButton: NSButton {
     var onDrag: ((NSEvent) -> Void)?
-    /// Whether a drag moves the row now. The pointer is an open hand if so.
-    var isDraggable = false {
+    /// Whether a drag moves the row now.
+    var isDraggable = false
+    /// Told when the pointer comes over a bullet that zooms, and when it leaves.
+    var onHover: ((Bool) -> Void)?
+    /// Whether a click zooms into the row. The pointer then brings up a disc and a tooltip.
+    var zoomsOnClick = false {
         didSet {
-            if isDraggable != oldValue {
-                window?.invalidateCursorRects(for: self)
+            guard zoomsOnClick != oldValue else { return }
+            toolTip = zoomsOnClick ? "Zoom In (⌘])" : nil
+            if !zoomsOnClick {
+                isHovered = false
+            }
+        }
+    }
+    private var hoverArea: NSTrackingArea?
+    private(set) var isHovered = false {
+        didSet {
+            if isHovered != oldValue {
+                onHover?(isHovered)
             }
         }
     }
 
     override func resetCursorRects() {
-        if isDraggable {
-            addCursorRect(bounds, cursor: .openHand)
-        }
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        // Only its own: the tooltip keeps an area here too.
+        guard hoverArea == nil else { return }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = zoomsOnClick
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    /// A row that scrolls away or is used again gets no word that the pointer left.
+    func endHover() {
+        isHovered = false
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -229,5 +279,36 @@ final class BulletButton: NSButton {
                 return
             }
         }
+    }
+}
+
+/// The disc behind a bullet under the pointer, which says a click zooms in.
+final class BulletHoverDisc: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        alphaValue = 0
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setShown(_ isShown: Bool) {
+        NSAnimationContext.runAnimationGroup { context in
+            // In a little faster than out, so the disc answers the pointer and leaves quietly.
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : (isShown ? 0.12 : 0.2)
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            animator().alphaValue = isShown ? 1 : 0
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.12).setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
     }
 }

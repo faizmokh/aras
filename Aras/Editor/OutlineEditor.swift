@@ -78,6 +78,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     private var keptInToday: Set<UUID> = []
     /// The group title above a row in Today, for the first row of each group.
     private var sectionTitles: [UUID: String] = [:]
+    /// How many tasks in each group of Today are still to do, by the group's first row.
+    private var sectionCounts: [UUID: Int] = [:]
     private let emptyLabel = NSTextField(labelWithString: "Nothing due today")
     /// Task counts under the rows drawn so far, for one version of the outline.
     private var progressCache: [UUID: (completed: Int, total: Int)] = [:]
@@ -121,6 +123,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
         store.focusProvider = { [weak self] in self?.currentFocus() }
         store.onRestore = { [weak self] focus in self?.didRestore(focus: focus) }
+        store.onRemoteChange = { [weak self] focus in self?.didChangeRemotely(focus: focus) }
         store.commandHandler = { [weak self] command in self?.performOnFocusedRow(command) }
         store.moveHandler = { [weak self] ids, parent in self?.move(ids, toEndOf: parent) ?? false }
         store.restoreFocus = { [weak self] focus in self?.restoreFocus(focus) }
@@ -391,7 +394,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     @discardableResult
     private func configure(_ cell: RowCellView, node: OutlineNode, row: Int) -> Bool {
         let meta = meta(for: node)
-        mark(cell, id: node.id)
+        mark(cell, id: node.id, row: row)
         if showsToday {
             // A flat list: no arrow to collapse, and the path stands in for the indent.
             let path = store.outline.breadcrumb(of: node.id)
@@ -399,9 +402,10 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
                 node: node,
                 depth: 0,
                 hasChildren: false,
-                meta: meta.text,
-                metaIsUrgent: meta.isUrgent,
+                meta: meta,
                 sectionTitle: sectionTitles[node.id],
+                sectionCount: sectionCounts[node.id],
+                sectionIsUrgent: sectionTitles[node.id] == "OVERDUE",
                 crumb: path.isEmpty ? nil : path.joined(separator: " › "),
                 isNoteOpen: node.id == openNoteID
             )
@@ -410,11 +414,12 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             node: node,
             depth: rows[row].depth,
             hasChildren: store.outline.hasChildren(node.id),
-            meta: meta.text,
-            metaIsUrgent: meta.isUrgent,
+            meta: meta,
             search: search,
             isNoteOpen: node.id == openNoteID,
-            hasGapAbove: hasGapAbove(row: row)
+            hasGapAbove: hasGapAbove(row: row),
+            isFirstChild: row > 0 && rows[row - 1].depth < rows[row].depth,
+            nextDepth: row + 1 < rows.count ? rows[row + 1].depth : 0
         )
     }
 
@@ -440,20 +445,19 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
     /// The note at a row's right edge: a task's due date, then progress through
     /// the tasks under it or the number of children a collapsed row hides.
-    private func meta(for node: OutlineNode) -> (text: String, isUrgent: Bool) {
-        var parts: [String] = []
-        var isUrgent = false
+    private func meta(for node: OutlineNode) -> RowMeta {
+        var meta = RowMeta()
         if node.kind == .task, !node.isCompleted, let due = node.dueDate {
             let calendar = Calendar.current
             if calendar.isDateInToday(due) {
-                parts.append("Today")
+                meta.due = RowMeta.Due(text: "Today", tone: .today)
             } else if calendar.isDateInTomorrow(due) {
-                parts.append("Tomorrow")
+                meta.due = RowMeta.Due(text: "Tomorrow", tone: .later)
             } else {
-                parts.append(Self.dueFormatter.string(from: due))
+                // Due today is not late yet.
+                let isLate = due < calendar.startOfDay(for: Date())
+                meta.due = RowMeta.Due(text: Self.dueFormatter.string(from: due), tone: isLate ? .late : .later)
             }
-            // Due today is not late yet.
-            isUrgent = due < calendar.startOfDay(for: Date())
         }
         if progressVersion != store.version {
             progressVersion = store.version
@@ -461,11 +465,11 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
         let progress = store.outline.taskProgress(under: node.id, cache: &progressCache)
         if progress.total > 0 {
-            parts.append("\(progress.completed)/\(progress.total)")
+            meta.progress = (progress.completed, progress.total)
         } else if node.isCollapsed, store.outline.hasChildren(node.id) {
-            parts.append("+\(store.outline.childCount(of: node.id))")
+            meta.hiddenCount = store.outline.childCount(of: node.id)
         }
-        return (parts.joined(separator: "  "), isUrgent)
+        return meta
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
@@ -478,15 +482,18 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     func reload(focus id: UUID? = nil, caret: Int = 0, inNote: Bool = false, everyRow: Bool = false) {
         let old = rows
         sectionTitles = [:]
+        sectionCounts = [:]
         if showsToday {
             let due = store.outline.dueTasks(keeping: keptInToday)
             keptInToday.formUnion(due.all)
             rows = due.all.map { Outline.Row(id: $0, depth: 0) }
             if let first = due.overdue.first {
                 sectionTitles[first] = "OVERDUE"
+                sectionCounts[first] = due.overdue.count { store.outline[$0]?.isCompleted == false }
             }
             if let first = due.today.first {
                 sectionTitles[first] = "TODAY"
+                sectionCounts[first] = due.today.count { store.outline[$0]?.isCompleted == false }
             }
         } else if search.isEmpty {
             rows = store.outline.visibleRows(root: rootID)
@@ -512,10 +519,15 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
     }
 
+    /// Set as a row is folded or opened, for the change that follows.
+    var slidesNextChange = false
+
     /// Brings the table from `old` to `rows`. An edit changes one run of rows
     /// and leaves the rows before and after it alone, so that run is taken
     /// out and the run that replaces it is put in.
     private func applyChanges(from old: [Outline.Row]) {
+        let slides = slidesNextChange && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        slidesNextChange = false
         let shared = min(old.count, rows.count)
         var prefix = 0
         while prefix < shared, old[prefix].id == rows[prefix].id {
@@ -534,10 +546,16 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             return
         }
         if !removed.isEmpty || !inserted.isEmpty {
-            tableView.beginUpdates()
-            tableView.removeRows(at: IndexSet(integersIn: removed), withAnimation: [])
-            tableView.insertRows(at: IndexSet(integersIn: inserted), withAnimation: [])
-            tableView.endUpdates()
+            // Children slide under their parent as it folds, and out as it opens.
+            let isFold = slides && removed.isEmpty != inserted.isEmpty
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = isFold ? 0.2 : 0
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                tableView.beginUpdates()
+                tableView.removeRows(at: IndexSet(integersIn: removed), withAnimation: isFold ? [.effectFade, .slideUp] : [])
+                tableView.insertRows(at: IndexSet(integersIn: inserted), withAnimation: isFold ? [.effectFade, .slideDown] : [])
+                tableView.endUpdates()
+            }
         }
         reconfigureRowsOnScreen()
     }
@@ -545,7 +563,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// A row that stayed may still look different: its text, its depth, its
     /// checkbox, or the task count of a row above the edit. Only rows that
     /// have a view need a look.
-    private func reconfigureRowsOnScreen() {
+    /// `animated` lets the rows below glide when a note opens or closes.
+    private func reconfigureRowsOnScreen(animated: Bool = false) {
         var changed = IndexSet()
         tableView.enumerateAvailableRowViews { rowView, row in
             guard rows.indices.contains(row), let node = store.outline[rows[row].id],
@@ -558,8 +577,10 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             // The table measures the rows at once, and a text view's new
             // height reaches its constraints only in this pass.
             tableView.updateConstraintsForSubtreeIfNeeded()
+            let glides = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0
+                context.duration = glides ? 0.16 : 0
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 tableView.noteHeightOfRows(withIndexesChanged: changed)
             }
         }
@@ -606,7 +627,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         guard let row = rowIndex(of: id) else { return }
         if inNote, openNoteID != id {
             openNoteID = id
-            reconfigureRowsOnScreen()
+            reconfigureRowsOnScreen(animated: true)
         }
         tableView.scrollRowToVisible(row)
         guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? RowCellView else {
@@ -649,6 +670,35 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         reload()
         if let focus, isOnPage(focus) {
             self.focus(focus.id, caret: focus.caret, inNote: focus.inNote)
+        } else if let first = rows.first {
+            self.focus(first.id, caret: 0)
+        }
+    }
+
+    /// Another device changed the outline. The page stays where it is, and the
+    /// caret stays put unless its row is gone.
+    private func didChangeRemotely(focus: EditorFocus?) {
+        if let root = rootID, store.outline[root] == nil {
+            rootID = nil
+            keptWhileSearching = []
+        }
+        let root = rootID
+        if !showsToday, store.outline.children(of: root).isEmpty {
+            store.update(undo: .none) { $0.insert(parent: root) }
+        }
+        reload()
+        if let picked = selection {
+            let isShown = [picked.anchor, picked.head].allSatisfy { rowIndex(of: $0) != nil }
+            setSelection(isShown ? picked : nil)
+            if isShown { return }
+        }
+        // With no caret in the outline, something else has the keyboard.
+        guard let focus else { return }
+        if isOnPage(focus) {
+            let now = currentFocus()
+            if now?.id != focus.id || now?.inNote != focus.inNote || now?.caret != focus.caret {
+                self.focus(focus.id, caret: focus.caret, inNote: focus.inNote)
+            }
         } else if let first = rows.first {
             self.focus(first.id, caret: 0)
         }
@@ -753,7 +803,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             return
         }
         self.openNoteID = nil
-        reconfigureRowsOnScreen()
+        reconfigureRowsOnScreen(animated: true)
     }
 
     /// Waits as `rowCellDidLeaveNote` does. The caret can also leave in the
@@ -906,6 +956,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             guard let node = store.outline[id], store.outline.hasChildren(id),
                   node.isCollapsed != (command == .collapse) else { return true }
             store.update { $0.toggleCollapsed(id) }
+            slidesNextChange = true
             reload(focus: id, caret: caret, inNote: inNote)
 
         case .zoomIn:
@@ -987,13 +1038,14 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         store.showOutline(zoomedTo: node.parentID)
     }
 
-    func rowCellTagNames(_ cell: RowCellView) -> [String] {
-        store.tagCounts(root: nil).map(\.name)
+    func rowCellTagNames(_ cell: RowCellView) -> [(name: String, count: Int)] {
+        store.tagCounts(root: nil)
     }
 
     func rowCellDidToggleDisclosure(_ cell: RowCellView) {
         guard let id = cell.nodeID else { return }
         store.update { $0.toggleCollapsed(id) }
+        slidesNextChange = true
         reload()
     }
 

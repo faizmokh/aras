@@ -9,6 +9,8 @@ struct PageNote: NSViewRepresentable {
     let store: OutlineStore
     let id: UUID
     let note: String
+    /// Whether the pointer is on the page's header, which is when an empty note offers itself.
+    var isHeaderHovered = false
 
     private static let largestShare: CGFloat = 0.45
 
@@ -22,6 +24,7 @@ struct PageNote: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.show(note, of: id)
+        context.coordinator.isHeaderHovered = isHeaderHovered
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
@@ -40,6 +43,29 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
     private let store: OutlineStore
     private let placeholder = NSTextField(labelWithString: "Add a note")
     private var id: UUID?
+    private var isFocused = false
+    var isHeaderHovered = false {
+        didSet {
+            if isHeaderHovered != oldValue {
+                showPlaceholder(animated: true)
+            }
+        }
+    }
+
+    /// "Add a note" stays out of the way until the pointer is on the header or
+    /// the caret is in the empty note.
+    private func showPlaceholder(animated: Bool) {
+        placeholder.isHidden = !textView.string.isEmpty
+        let alpha: CGFloat = isHeaderHovered || isFocused ? 1 : 0
+        if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                placeholder.animator().alphaValue = alpha
+            }
+        } else {
+            placeholder.alphaValue = alpha
+        }
+    }
 
     init(store: OutlineStore) {
         self.store = store
@@ -59,6 +85,7 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
         placeholder.sizeToFit()
         // A label's text starts 2 points in from its edge.
         placeholder.setFrameOrigin(NSPoint(x: -2, y: floor((RowStyle.pageNoteLineHeight - placeholder.frame.height) / 2)))
+        placeholder.alphaValue = 0
         textView.addSubview(placeholder)
 
         scrollView.documentView = textView
@@ -88,7 +115,7 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
         if isOther {
             textView.scroll(.zero)
         }
-        placeholder.isHidden = !note.isEmpty
+        showPlaceholder(animated: false)
     }
 
     func height(forWidth width: CGFloat) -> CGFloat {
@@ -133,7 +160,7 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
         guard let id else { return }
         restyle()
         let note = textView.string
-        placeholder.isHidden = !note.isEmpty
+        showPlaceholder(animated: false)
         store.update(undo: .typing(id)) { $0.setNote(note, for: id) }
     }
 
@@ -157,13 +184,18 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
 
     func rowTextViewDidFocus(_ view: RowTextView) {
         store.breakTypingRun()
+        isFocused = true
+        showPlaceholder(animated: true)
     }
 
     func rowTextViewBreakTypingRun(_ view: RowTextView) {
         store.breakTypingRun()
     }
 
-    func rowTextViewDidBlur(_ view: RowTextView) {}
+    func rowTextViewDidBlur(_ view: RowTextView) {
+        isFocused = false
+        showPlaceholder(animated: true)
+    }
 
     func rowTextViewDidToggleMarkers(_ view: RowTextView) {
         restyle()
@@ -175,8 +207,8 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
         store.toggleTagSearch(name)
     }
 
-    func rowTextViewTagNames(_ view: RowTextView) -> [String] {
-        store.tagCounts(root: nil).map(\.name)
+    func rowTextViewTagNames(_ view: RowTextView) -> [(name: String, count: Int)] {
+        store.tagCounts(root: nil)
     }
 
     // Whole rows are not pasted into or selected from a note.

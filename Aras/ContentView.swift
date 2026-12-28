@@ -1,8 +1,11 @@
 import OutlineCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     let store: OutlineStore
+    let sync: CloudSync
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -11,13 +14,15 @@ struct ContentView: View {
                 Color.clear.frame(height: Self.titleBarHeight)
             }
             StorageWarnings(store: store)
-            if store.isSearching {
-                FilterPill(store: store)
-            }
             if store.isShowingToday {
                 TodayHeader(store: store)
             } else {
                 ZoomHeader(store: store)
+            }
+            if store.isSearching {
+                // Under the page header, as part of it.
+                FilterPill(store: store, joinsHeader: hasHeader)
+                    .transition(.offset(y: -6).combined(with: .opacity))
             }
             OutlineEditor(
                 store: store,
@@ -28,11 +33,27 @@ struct ContentView: View {
                 topInset: hasBanner || hasHeader ? 8 : Self.titleBarHeight + PageHeader.top
             )
             .overlay(alignment: .bottom) {
-                if let notice = store.moveNotice {
-                    MoveNoticeView(store: store, notice: notice)
+                ZStack {
+                    if let notice = store.moveNotice {
+                        MoveNoticeView(store: store, notice: notice)
+                            // Rises into place and fades away where it is.
+                            .transition(.asymmetric(
+                                insertion: .offset(y: 8).combined(with: .opacity),
+                                removal: .opacity
+                            ))
+                    }
                 }
+                .animation(
+                    reduceMotion
+                        ? nil
+                        : store.moveNotice == nil ? .easeOut(duration: 0.15) : .spring(response: 0.3, dampingFraction: 0.8),
+                    value: store.moveNotice?.id
+                )
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: store.isSearching)
+        // A warning pushes the rows down. It does not jump in over them.
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: warnings)
         // The window has no bar: the outline runs to its top edge, and the
         // traffic lights and the Today button float over it.
         .ignoresSafeArea(.container, edges: .top)
@@ -40,6 +61,12 @@ struct ContentView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarSpacer(.flexible)
+            if SyncStatusButton.isShown(for: sync.status) {
+                ToolbarItem(placement: .primaryAction) {
+                    SyncStatusButton(sync: sync)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
             ToolbarItem(placement: .primaryAction) {
                 Toggle(isOn: Binding(get: { store.isShowingToday }, set: { _ in store.toggleToday() })) {
                     Label("Today", systemImage: "calendar")
@@ -52,19 +79,28 @@ struct ContentView: View {
         .frame(minWidth: 480, minHeight: 360)
         .background(Color(nsColor: .textBackgroundColor))
         .overlay {
-            if store.isPaletteOpen {
-                ZStack(alignment: .top) {
+            ZStack(alignment: .top) {
+                if store.isPaletteOpen {
                     // Dims the outline a little and closes the palette on a click outside it.
                     Color.black.opacity(0.06)
                         .contentShape(Rectangle())
                         .onTapGesture { store.closePalette() }
+                        .transition(.opacity)
                     CommandPalette(store: store)
                         .id(store.paletteOpenings)
                         .padding(.top, 44)
                         .padding(.horizontal, 24)
                         .padding(.bottom, 24)
+                        // Settles into place, and fades out faster than it came.
+                        .transition(.asymmetric(
+                            insertion: .scale(scale: 0.98, anchor: .top).combined(with: .opacity),
+                            removal: .opacity
+                        ))
                 }
             }
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: store.isPaletteOpen ? 0.14 : 0.09), value: store.isPaletteOpen
+            )
         }
         .sheet(isPresented: Bindable(store).isChoosingBackup) {
             BackupChooser(store: store)
@@ -81,6 +117,7 @@ struct ContentView: View {
     private static let titleBarHeight: CGFloat = 28
 
     private var hasHeader: Bool { store.isShowingToday || store.zoomRootID != nil }
+    private var warnings: [Bool] { [store.loadProblem != nil, store.backupError != nil, store.saveError != nil] }
     private var hasBanner: Bool {
         store.isSearching || store.loadProblem != nil || store.backupError != nil || store.saveError != nil
     }
@@ -96,12 +133,24 @@ private struct MoveNoticeView: View {
         HStack(spacing: 12) {
             Text(notice.text)
                 .lineLimit(1)
-            Button("Undo") { store.undoManager.undo() }
-                .controlSize(.small)
+            Divider()
+                .frame(height: 14)
+            Button {
+                store.undoManager.undo()
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Undo")
+                        .fontWeight(.medium)
+                        .foregroundStyle(Color.accentColor)
+                    Keycap("⌘Z")
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
         .font(.system(size: 13))
         .padding(.leading, 14)
-        .padding(.trailing, 8)
+        .padding(.trailing, 10)
         .padding(.vertical, 7)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
@@ -124,34 +173,41 @@ private struct StorageWarnings: View {
     var body: some View {
         if let problem = store.loadProblem {
             if let backup = problem.backupURL {
-                banner("Aras could not read your outline, so it started a new one. The old file was kept as \(backup.lastPathComponent).") {
+                banner(
+                    "Aras could not read your outline.",
+                    "It started a new one and kept the old file as \(backup.lastPathComponent)."
+                ) {
                     Button("Restore from Backup…") { store.chooseBackup() }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
                     Button("Dismiss") { store.dismissLoadProblem() }
                 }
             } else {
-                banner("Aras could not read your outline. Changes will not be saved, so the existing file is not replaced.") {
+                banner(
+                    "Aras could not read your outline.",
+                    "Changes will not be saved, so the existing file is not replaced."
+                ) {
                     Button("Show in Finder") { NSWorkspace.shared.open(store.storageFolderURL) }
                 }
             }
         }
         if let error = store.backupError {
-            banner("Your outline is saved, but Aras could not make a backup of it. \(error)") {
+            banner("Aras could not make a backup.", "Your outline is saved. \(error)") {
                 Button("Dismiss") { store.dismissBackupError() }
             }
         }
         if let error = store.saveError {
-            banner("Aras could not save your outline. \(error)") {
+            banner("Aras could not save your outline.", "\(error)") {
                 Button("Try Again") { store.saveNow() }
             }
         }
     }
 
-    private func banner(_ message: String, @ViewBuilder actions: () -> some View) -> some View {
+    /// `lead` says what happened and `reason` what it means or why.
+    private func banner(_ lead: String, _ reason: String, @ViewBuilder actions: () -> some View) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.yellow)
-            Text(message)
+            (Text(lead).fontWeight(.semibold) + Text(" " + reason))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             actions()
@@ -161,6 +217,8 @@ private struct StorageWarnings: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(.yellow.opacity(0.15))
+        .overlay(alignment: .bottom) { Rectangle().fill(.yellow.opacity(0.4)).frame(height: 1) }
+        .transition(.opacity)
     }
 }
 
@@ -168,6 +226,8 @@ private struct StorageWarnings: View {
 /// opens the palette to change the filter, and the cross clears it.
 private struct FilterPill: View {
     let store: OutlineStore
+    /// True under a page header, which it then closes.
+    var joinsHeader = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -205,7 +265,8 @@ private struct FilterPill: View {
         .background(.quaternary.opacity(0.5), in: Capsule())
         // Lines up with the bullets of the rows below.
         .padding(.horizontal, 31)
-        .padding(.top, 10)
+        .padding(.top, joinsHeader ? 10 - PageHeader.bottom : 10)
+        .padding(.bottom, joinsHeader ? PageHeader.bottom - 8 : 0)
         .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
         .frame(maxWidth: .infinity)
     }
@@ -250,7 +311,9 @@ private struct TodayHeader: View {
                     Text(outlineTitle).lineLimit(1)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CrumbStyle())
+            .padding(.leading, -CrumbStyle.inset.width)
+            .padding(.vertical, -CrumbStyle.inset.height)
             .font(.system(size: 12))
             .foregroundStyle(PageHeader.secondary)
 
@@ -281,26 +344,39 @@ private struct TodayHeader: View {
 /// The breadcrumb and title of the bullet the window is zoomed into.
 private struct ZoomHeader: View {
     let store: OutlineStore
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let rootID = store.zoomRootID, let root = store.outline[rootID] {
             VStack(alignment: .leading, spacing: PageHeader.gap) {
-                HStack(spacing: 4) {
-                    crumb("Home", target: nil)
-                    ForEach(store.outline.ancestors(of: rootID)) { ancestor in
-                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
-                        crumb(title(of: ancestor), target: ancestor.id)
+                // One page's path and title fade into the next one's.
+                ZStack(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: PageHeader.gap) {
+                        HStack(spacing: 0) {
+                            crumb("Home", target: nil)
+                            ForEach(store.outline.ancestors(of: rootID)) { ancestor in
+                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                                crumb(title(of: ancestor), target: ancestor.id)
+                            }
+                        }
+                        // The room each crumb has for its highlight does not move the line.
+                        .padding(.leading, -CrumbStyle.inset.width)
+                        .padding(.vertical, -CrumbStyle.inset.height)
+                        .font(.system(size: 12))
+                        .foregroundStyle(PageHeader.secondary)
+
+                        Text(title(of: root))
+                            .font(PageHeader.titleFont)
+                            .tracking(PageHeader.titleTracking)
+                            .lineLimit(2)
                     }
+                    .id(rootID)
+                    .transition(.opacity)
                 }
-                .font(.system(size: 12))
-                .foregroundStyle(PageHeader.secondary)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: rootID)
 
-                Text(title(of: root))
-                    .font(PageHeader.titleFont)
-                    .tracking(PageHeader.titleTracking)
-                    .lineLimit(2)
-
-                PageNote(store: store, id: rootID, note: root.note)
+                PageNote(store: store, id: rootID, note: root.note, isHeaderHovered: isHovered)
             }
             // Lines up with the bullets of the top-level rows below.
             .padding(.horizontal, 35)
@@ -308,16 +384,71 @@ private struct ZoomHeader: View {
             .padding(.bottom, PageHeader.bottom)
             .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
             .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
         }
     }
 
     private func crumb(_ title: String, target: UUID?) -> some View {
-        Button(title) { store.zoomRootID = target }
-            .buttonStyle(.plain)
-            .lineLimit(1)
+        CrumbButton(store: store, title: title, target: target)
     }
 
     private func title(of node: OutlineNode) -> String {
         node.text.isEmpty ? "Untitled" : node.text
+    }
+}
+
+/// A step of the path. Rows dragged onto it move to the end of that bullet,
+/// or of the top level for Home.
+private struct CrumbButton: View {
+    let store: OutlineStore
+    let title: String
+    let target: UUID?
+    @State private var isTargeted = false
+
+    private static let rowDrag = UTType(importedAs: "com.faizmokh.aras.row-drag")
+
+    var body: some View {
+        Button(title) { store.zoomRootID = target }
+            .buttonStyle(CrumbStyle())
+            .lineLimit(1)
+            .background(
+                Color.accentColor.opacity(isTargeted && canTake ? 0.2 : 0),
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .onDrop(of: [Self.rowDrag], isTargeted: $isTargeted) { _ in
+                store.moveDraggedRows(to: target, title: title)
+            }
+    }
+
+    private var canTake: Bool {
+        !store.draggedIDs.isEmpty && store.outline.canMove(store.draggedIDs, under: target)
+    }
+}
+
+/// A step of a breadcrumb, which lights up under the pointer to show it can be clicked.
+private struct CrumbStyle: ButtonStyle {
+    /// The room around the title that the highlight fills.
+    static let inset = CGSize(width: 4, height: 2)
+
+    func makeBody(configuration: Configuration) -> some View {
+        Crumb(configuration: configuration)
+    }
+
+    private struct Crumb: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+
+        var body: some View {
+            configuration.label
+                .padding(.horizontal, CrumbStyle.inset.width)
+                .padding(.vertical, CrumbStyle.inset.height)
+                .background(
+                    Color.primary.opacity(configuration.isPressed ? 0.1 : isHovered ? 0.06 : 0),
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+                .contentShape(Rectangle())
+                .onHover { isHovered = $0 }
+        }
     }
 }

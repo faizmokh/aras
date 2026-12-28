@@ -47,6 +47,7 @@ extension OutlineEditorController {
 
     func beginDrag(of roots: [UUID]) {
         drag = RowDrag(roots: roots, all: Set(store.outline.subtrees(of: roots).map(\.id)))
+        store.draggedIDs = roots
         markRows()
     }
 
@@ -276,6 +277,9 @@ extension OutlineEditorController {
     private func clearDrag() {
         drag.timer?.invalidate()
         drag = RowDrag()
+        if !store.draggedIDs.isEmpty {
+            store.draggedIDs = []
+        }
         tableView.hideDropLine()
         markRows()
     }
