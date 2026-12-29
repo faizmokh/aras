@@ -1,0 +1,23 @@
+.aras-links {
+  display:flex;
+  gap:1.5rem;
+  justify-content:center;
+  padding:0 0 2rem;
+  font-size:15px;
+}
+.aras-links a, .aras-page a {color:#125cbe;text-underline-offset:.2em}
+.aras-links a:not(:hover), .aras-page .brand {text-decoration:none}
+.aras-page {background:#fff;color:#16171a}
+.aras-page main {
+  display:block;
+  width:min(88%,680px);
+  padding:clamp(32px,7vw,80px) 0;
+  min-height:0;
+}
+.aras-page .brand {justify-content:start;color:inherit;width:fit-content}
+.aras-page h1 {font-size:clamp(38px,6vw,56px);margin:1em 0 .42em}
+.aras-page h2 {margin:1.65em 0 .4em;font-size:clamp(22px,4vw,27px);letter-spacing:-.035em}
+.aras-page p {margin:.8em 0;font-size:18px;line-height:1.6;color:#363d48;text-wrap:pretty;letter-spacing:-.012em;overflow-wrap:anywhere}
+.aras-page .updated {font-size:15px;color:#586272;margin-bottom:1.8em}
+.aras-page code {font-size:.88em;background:#edf3fb;padding:.12em .3em;border-radius:5px}
+.aras-page .aras-links {border-top:1px solid #e4e8ef;padding:1.6rem 0 0;margin-top:3rem;justify-content:start}

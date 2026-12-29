@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Aras — An outliner for macOS</title>
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="minimal.css">
+  <link rel="stylesheet" href="download.css">
+  <link rel="stylesheet" href="brew.css">
+  <script defer src="brew.js"></script>
+</head>
+<body class="blue macos">
+<main>
+  <header>
+    <div class="brand"><img src="icon.png" alt="">Aras</div>
+    <h1>An outliner for macOS<span>.</span></h1>
+    <p>Built for thinking in lists.</p>
+    <div class="action install switch">
+      <div class="selector" role="group" aria-label="Install method">
+        <button aria-pressed="true" aria-controls="direct">Download</button>
+        <button aria-pressed="false" aria-controls="terminal">Homebrew</button>
+      </div>
+      <div id="direct"><a class="download" href="https://github.com/faizmokh/aras/releases/latest"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v10m-4-4 4 4 4-4M3 13v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2"/></svg>Download for Mac</a></div>
+      <div id="terminal" hidden>
+        <p class="instruction">Run in Terminal</p>
+        <div class="command">
+        <code>brew install --cask faizmokh/tap/aras</code>
+        <button class="copy" aria-label="Copy Homebrew command" title="Copy Homebrew command"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M7 7h10v10H7z M4 13H3V3h10v1"/></svg></button>
+      </div>
+      <div class="feedback" role="status"></div>
+      </div>
+      <p class="requirements">macOS 27 or later · Apple silicon</p>
+    </div>
+  </header>
+  <figure role="img" aria-label="Aras showing a studio website outline with nested notes, tasks, tags, and due dates.">
+    <div class="bar">
+      <i></i><i></i><i></i>
+      <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45">
+        <rect x="2" y="4" width="16" height="14" rx="3"/>
+        <path d="M2 8h16M6 2v4m8-4v4M6 11h2m1 0h2m1 0h2M6 14h2m1 0h2"/>
+      </svg>
+    </div>
+    <ul>
+      <li><strong>Studio website</strong> <em>#design</em>
+        <ul>
+          <li><b>Home page</b>
+            <ul>
+              <li>Lead with the new identity<small>Blue wordmark on a white background.</small></li>
+              <li class="task done">Choose three projects</li>
+              <li class="task"><time>Today</time>Send draft to Maya</li>
+            </ul>
+          </li>
+          <li class="closed"><b>About the studio</b></li>
+        </ul>
+      </li>
+      <li><strong>Client meeting</strong> <em>#notes</em>
+        <ul>
+          <li>Walk through the new layout</li>
+          <li class="task"><time>Friday</time>Confirm launch date</li>
+        </ul>
+      </li>
+      <li class="closed"><strong>Inspiration</strong></li>
+    </ul>
+  </figure>
+</main>
+</body>
+</html>

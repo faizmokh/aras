@@ -1,0 +1,37 @@
+.install {font-size:14px}
+.install button {cursor:pointer;color:inherit;font:inherit;border:0;background:transparent}
+.install svg {margin:0;color:inherit;width:17px;height:17px}
+.install .command {
+  display:flex;align-items:center;justify-content:space-between;width:fit-content;
+  margin:15px auto 0;border-radius:11px;border:1px solid #e0e4ea;background:#f7f8fa;
+  padding-left:14px;color:#343940;gap:10px;
+}
+.command code {font:clamp(10px,3.25vw,13px) ui-monospace,monospace;user-select:all}
+.command .copy {display:grid;place-items:center;width:40px;height:40px;color:#626873;border-radius:10px}
+.command .copy:hover {background:#e9edf3;color:#0968e9}
+.command .copy.ok {color:#137446}
+.command .copy.ok path {d:path("M4 10l4 4 8-9")}
+.feedback {position:absolute;left:0;right:0;pointer-events:none;font-size:12px;margin-top:5px;color:#39567a}
+.install .buttons {display:flex;justify-content:center;align-items:center;gap:10px}
+.install .download,.buttons .alternative {font-size:16px}
+.buttons .alternative {display:flex;align-items:center;justify-content:center;gap:9px;border:1px solid #d9dde5;height:49px;border-radius:30px;font-weight:540;padding:0 21px;background:white}
+.buttons .alternative:hover {background:#f5f7fa}
+dialog {width:min(94%,480px);border:none;padding:34px 18px 45px;border-radius:20px;color:inherit;box-shadow:0 20px 64px #0002}
+dialog::backdrop {background:#10192845;backdrop-filter:blur(3px)}
+dialog h2 {font-size:23px;letter-spacing:-.035em;margin:0 0 12px}
+dialog a {color:#0960cb}
+dialog p,.switch p.instruction {font-size:14px;letter-spacing:0}
+dialog .close {position:absolute;right:10px;top:10px;font-size:21px;width:32px;height:32px;color:#626873}
+.switch .selector {display:flex;margin:0 auto 14px;width:fit-content;background:#eef0f4;padding:3px;border-radius:25px}
+.selector button {padding:7px 16px;border-radius:22px;color:#525966;font-weight:500}
+.selector [aria-pressed=true] {background:white;box-shadow:0 1px 4px #15203b26;color:#151a22}
+.switch .command {margin-top:4px}
+.switch .instruction {margin-top:13px}
+@media(max-width:480px) {
+ .install .command {gap:2px;padding-left:8px}
+ .command .copy {width:34px}
+ .install .download,.buttons .alternative {height:44px;padding:0 12px;font-size:14px;gap:5px}
+ .install .buttons {gap:6px}
+ dialog {padding-inline:6px}
+ dialog h2 {font-size:19px}
+}
