@@ -236,6 +236,8 @@ extension OutlineEditorController {
             reload()
             return false
         }
+        // The rows were carried here, so they do not glide from where they were.
+        jumpsNextChange = true
         if wasSelected {
             reload()
             self.tableView.window?.makeFirstResponder(self.tableView)

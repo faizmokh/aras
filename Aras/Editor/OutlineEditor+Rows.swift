@@ -29,7 +29,7 @@ extension OutlineEditorController: OutlineTableViewHandling {
         guard wanted != selection else { return }
         selection = wanted
         updateHighlight()
-        markRows()
+        markRows(pours: true)
     }
 
     /// Works out which rows are selected, those under a selected row included.
@@ -56,10 +56,16 @@ extension OutlineEditorController: OutlineTableViewHandling {
     }
 
     /// Shows on each row whether it is selected, on the move, or where a drop goes.
-    func markRows() {
+    /// `pours` is for a change to the selection: the band runs into each row that joins it.
+    func markRows(pours: Bool = false) {
         tableView.enumerateAvailableRowViews { rowView, row in
             guard rows.indices.contains(row), let cell = rowView.view(atColumn: 0) as? RowCellView else { return }
+            let wasSelected = cell.isRowSelected
             mark(cell, id: rows[row].id, row: row)
+            if pours, cell.isRowSelected, !wasSelected {
+                // From the row above if the selection reaches it from there, else from below.
+                cell.pourSelection(fromTop: !cell.startsSelection || cell.endsSelection)
+            }
         }
     }
 

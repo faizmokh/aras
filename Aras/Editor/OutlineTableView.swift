@@ -165,6 +165,19 @@ final class OutlineTableView: NSTableView {
     }
 }
 
+/// A scroll view takes clicks in its content insets for itself. The page header
+/// lies there, so this hands them on to it.
+final class OutlineScrollView: NSScrollView {
+    /// What is shown in the top inset, beside the document in the clip view.
+    weak var insetView: NSView?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        guard hit === self, let insetView, !insetView.isHidden else { return hit }
+        return insetView.hitTest(contentView.convert(point, from: superview)) ?? hit
+    }
+}
+
 /// A line with a ring at its start, at the level the rows would have, and at
 /// its end the name of the row they would go under.
 private final class DropLineView: NSView {
@@ -214,6 +227,8 @@ final class BulletButton: NSButton {
     var isDraggable = false
     /// Told when the pointer comes over a bullet that zooms, and when it leaves.
     var onHover: ((Bool) -> Void)?
+    /// Told when the mouse goes down on a bullet that zooms, and when it is let go.
+    var onPress: ((Bool) -> Void)?
     /// Whether a click zooms into the row. The pointer then brings up a disc and a tooltip.
     var zoomsOnClick = false {
         didSet {
@@ -266,6 +281,17 @@ final class BulletButton: NSButton {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled, let window else { return }
         let start = event.locationInWindow
+        let gives = zoomsOnClick
+        if gives {
+            onPress?(true)
+            // The loop below keeps the events, so the press is shown now.
+            CATransaction.flush()
+        }
+        defer {
+            if gives {
+                onPress?(false)
+            }
+        }
         while let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
             let point = next.locationInWindow
             if next.type == .leftMouseUp {
@@ -282,6 +308,35 @@ final class BulletButton: NSButton {
     }
 }
 
+extension NSView {
+    /// The view at `scale` of its size around its own centre. A view's layer
+    /// is anchored at a corner, so a plain scale would pull it to one side.
+    func scale(aboutCenter scale: CGFloat) -> CATransform3D {
+        var transform = CATransform3DMakeTranslation(bounds.midX, bounds.midY, 0)
+        transform = CATransform3DScale(transform, scale, scale, 1)
+        return CATransform3DTranslate(transform, -bounds.midX, -bounds.midY, 0)
+    }
+
+    /// Gives a little under the pointer while the mouse is down, and springs back when it is let go.
+    func showPress(_ isPressed: Bool) {
+        guard let layer else { return }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            layer.removeAnimation(forKey: "press")
+            return
+        }
+        let press = CABasicAnimation(keyPath: "transform")
+        press.fromValue = layer.presentation()?.transform ?? CATransform3DIdentity
+        press.toValue = isPressed ? scale(aboutCenter: 0.8) : CATransform3DIdentity
+        press.duration = isPressed ? 0.08 : 0.18
+        press.timingFunction = isPressed
+            ? CAMediaTimingFunction(name: .easeOut) : CAMediaTimingFunction(controlPoints: 0.3, 1.5, 0.5, 1)
+        // Held small for as long as the mouse is down.
+        press.fillMode = .forwards
+        press.isRemovedOnCompletion = !isPressed
+        layer.add(press, forKey: "press")
+    }
+}
+
 /// The disc behind a bullet under the pointer, which says a click zooms in.
 final class BulletHoverDisc: NSView {
     override init(frame frameRect: NSRect) {
@@ -295,12 +350,23 @@ final class BulletHoverDisc: NSView {
     }
 
     func setShown(_ isShown: Bool) {
+        let isStill = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         NSAnimationContext.runAnimationGroup { context in
             // In a little faster than out, so the disc answers the pointer and leaves quietly.
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : (isShown ? 0.12 : 0.2)
+            context.duration = isStill ? 0 : (isShown ? 0.12 : 0.2)
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             animator().alphaValue = isShown ? 1 : 0
         }
+        guard !isStill, let layer else { return }
+        // It grows out of the bullet, so the two read as one control.
+        let small = scale(aboutCenter: 0.3)
+        let bloom = CABasicAnimation(keyPath: "transform")
+        bloom.fromValue = isShown ? small : CATransform3DIdentity
+        bloom.toValue = isShown ? CATransform3DIdentity : small
+        bloom.duration = isShown ? 0.18 : 0.2
+        bloom.timingFunction = isShown
+            ? CAMediaTimingFunction(controlPoints: 0.3, 1.5, 0.5, 1) : CAMediaTimingFunction(name: .easeOut)
+        layer.add(bloom, forKey: "bloom")
     }
 
     override func draw(_ dirtyRect: NSRect) {

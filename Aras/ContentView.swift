@@ -6,22 +6,19 @@ struct ContentView: View {
     let store: OutlineStore
     let sync: CloudSync
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The Today button's icon: a calendar page with today's date on it.
+    @State private var todaySymbol = TodaySymbol.name()
+    @State private var isTodayHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if hasBanner || hasHeader {
-                // Keeps a banner, the filter or a page header clear of the toolbar items.
+            if hasBanner {
+                // Keeps a banner or the filter clear of the toolbar items.
                 Color.clear.frame(height: Self.titleBarHeight)
             }
             StorageWarnings(store: store)
-            if store.isShowingToday {
-                TodayHeader(store: store)
-            } else {
-                ZoomHeader(store: store)
-            }
-            if store.isSearching {
-                // Under the page header, as part of it.
-                FilterPill(store: store, joinsHeader: hasHeader)
+            if store.isSearching, !hasHeader {
+                FilterPill(store: store)
                     .transition(.offset(y: -6).combined(with: .opacity))
             }
             OutlineEditor(
@@ -30,8 +27,15 @@ struct ContentView: View {
                 query: store.searchQuery,
                 showsToday: store.isShowingToday,
                 // With nothing above them, the rows start where a page header would.
-                topInset: hasBanner || hasHeader ? 8 : Self.titleBarHeight + PageHeader.top
+                topInset: hasBanner || hasHeader ? 8 : Self.titleBarHeight + PageHeader.top,
+                // Part of the page: it scrolls away with the rows.
+                header: hasHeader
+                    ? AnyView(ScrollingHeader(store: store, topRoom: hasBanner ? 0 : Self.titleBarHeight))
+                    : nil
             )
+            // Rows keep the fonts and sizes they were built with, so a change
+            // in Settings builds the editor again.
+            .id(AppSettings.shared.styleVersion)
             .overlay(alignment: .bottom) {
                 ZStack {
                     if let notice = store.moveNotice {
@@ -68,16 +72,17 @@ struct ContentView: View {
                 .sharedBackgroundVisibility(.hidden)
             }
             ToolbarItem(placement: .primaryAction) {
-                Toggle(isOn: Binding(get: { store.isShowingToday }, set: { _ in store.toggleToday() })) {
-                    Label("Today", systemImage: "calendar")
-                }
-                .help("Tasks due today or overdue (⌘T)")
+                TodayButton(store: store, symbol: todaySymbol, isHovered: $isTodayHovered)
             }
-            // A bare icon, with no glass behind it.
+            // The button brings its own glass, larger than the toolbar's.
             .sharedBackgroundVisibility(.hidden)
         }
         .frame(minWidth: 480, minHeight: 360)
         .background(Color(nsColor: .textBackgroundColor))
+        .overlay(alignment: .topTrailing) {
+            // In the page, as the toolbar would clip it.
+            TodayHint(isShowingToday: store.isShowingToday, isHovered: isTodayHovered)
+        }
         .overlay {
             ZStack(alignment: .top) {
                 if store.isPaletteOpen {
@@ -105,11 +110,16 @@ struct ContentView: View {
         .sheet(isPresented: Bindable(store).isChoosingBackup) {
             BackupChooser(store: store)
         }
+        .onAppear {
+            AppSettings.shared.applyTheme()
+            store.updateDockBadge()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             store.saveNow()
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
             store.dayChanged()
+            todaySymbol = TodaySymbol.name()
         }
     }
 
@@ -118,8 +128,107 @@ struct ContentView: View {
 
     private var hasHeader: Bool { store.isShowingToday || store.zoomRootID != nil }
     private var warnings: [Bool] { [store.loadProblem != nil, store.backupError != nil, store.saveError != nil] }
+    /// Whether something stays put above the outline: a warning, or the filter of a page with no header.
     private var hasBanner: Bool {
-        store.isSearching || store.loadProblem != nil || store.backupError != nil || store.saveError != nil
+        (store.isSearching && !hasHeader) || store.loadProblem != nil || store.backupError != nil
+            || store.saveError != nil
+    }
+}
+
+/// Switches between the outline and the Today list. Its glass is tinted while Today shows.
+private struct TodayButton: View {
+    let store: OutlineStore
+    let symbol: String
+    @Binding var isHovered: Bool
+    @Environment(\.appearsActive) private var appearsActive
+
+    var body: some View {
+        Button {
+            isHovered = false
+            store.toggleToday()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .medium))
+                // A window in the background loses the tint, and white would be lost with it.
+                .foregroundStyle(store.isShowingToday && appearsActive ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+                .frame(width: Self.size, height: Self.size)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(
+            store.isShowingToday ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
+            in: .circle
+        )
+        .onHover { isHovered = $0 }
+        .accessibilityLabel("Today")
+        .accessibilityHint("Shows tasks due today or overdue")
+        .accessibilityAddTraits(store.isShowingToday ? .isSelected : [])
+    }
+
+    static let size: CGFloat = 34
+}
+
+/// What the Today button does and its shortcut, shown under it while the pointer rests on it.
+private struct TodayHint: View {
+    let isShowingToday: Bool
+    let isHovered: Bool
+    @State private var isShown = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if isShown {
+                HStack(spacing: 6) {
+                    Text(isShowingToday ? "Back to Outline" : "Today")
+                    Keycap("⌘T")
+                }
+                .font(.system(size: 12))
+                .padding(.leading, 10)
+                .padding(.trailing, 7)
+                .padding(.vertical, 5)
+                .glassEffect(.regular, in: .capsule)
+                .transition(.offset(y: reduceMotion ? 0 : -4).combined(with: .opacity))
+            }
+        }
+        .padding(.top, 48)
+        .padding(.trailing, 10)
+        .ignoresSafeArea(.container, edges: .top)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: isHovered) {
+            // A pointer that only passes over the button does not bring it up.
+            if isHovered {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+            }
+            withAnimation(.easeOut(duration: 0.12)) { isShown = isHovered }
+        }
+    }
+}
+
+/// The header of the Today list or of a zoomed bullet, with the filter under
+/// it. It is shown inside the outline's scroll view, above the first row.
+private struct ScrollingHeader: View {
+    let store: OutlineStore
+    /// Room above the header, which keeps it clear of the toolbar items.
+    let topRoom: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: topRoom)
+            if store.isShowingToday {
+                TodayHeader(store: store)
+            } else {
+                ZoomHeader(store: store)
+            }
+            if store.isSearching {
+                // Under the page header, as part of it.
+                FilterPill(store: store, joinsHeader: true)
+                    .transition(.offset(y: -6).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: store.isSearching)
     }
 }
 
@@ -230,39 +339,51 @@ private struct FilterPill: View {
     var joinsHeader = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Button {
-                store.togglePalette()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Button {
+                    store.togglePalette()
+                } label: {
                     Text(store.searchQuery)
+                        .fontWeight(.medium)
                         .lineLimit(1)
-                    Text(matchSummary)
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Change the filter (⌘F)")
+                .buttonStyle(.plain)
+                .help("Change the filter (⌘F)")
 
-            Button {
-                store.endSearch()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
+                Button {
+                    store.endSearch()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Clear the filter (esc)")
+                .accessibilityLabel("Clear filter")
             }
-            .buttonStyle(.plain)
-            .help("Clear the filter (esc)")
-            .accessibilityLabel("Clear filter")
+            .foregroundStyle(Self.tint)
+            .padding(.leading, 10)
+            .padding(.trailing, 5)
+            .padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.14), in: Capsule())
+
+            Text(matchSummary)
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(PageHeader.secondary)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Keycap("esc")
+                Text("to clear")
+            }
+            .foregroundStyle(PageHeader.secondary)
+            .accessibilityHidden(true)
         }
         .font(.system(size: 12))
-        .padding(.leading, 10)
-        .padding(.trailing, 6)
-        .padding(.vertical, 4)
-        .background(.quaternary.opacity(0.5), in: Capsule())
         // Lines up with the bullets of the rows below.
         .padding(.horizontal, 31)
         .padding(.top, joinsHeader ? 10 - PageHeader.bottom : 10)
@@ -270,6 +391,8 @@ private struct FilterPill: View {
         .frame(maxWidth: RowStyle.columnWidth, alignment: .leading)
         .frame(maxWidth: .infinity)
     }
+
+    private static let tint = Color(nsColor: RowStyle.accentText)
 
     private var matchSummary: String {
         let count = store.matchCount(root: store.zoomRootID, matching: OutlineSearch(store.searchQuery))
@@ -345,6 +468,7 @@ private struct TodayHeader: View {
 private struct ZoomHeader: View {
     let store: OutlineStore
     @State private var isHovered = false
+    @State private var isNoteFocused = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -376,7 +500,12 @@ private struct ZoomHeader: View {
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: rootID)
 
-                PageNote(store: store, id: rootID, note: root.note, isHeaderHovered: isHovered)
+                PageNote(store: store, id: rootID, note: root.note, isHeaderHovered: isHovered) {
+                    isNoteFocused = $0
+                }
+                // An empty note takes no room until the caret is in it. "Add a
+                // note" then shows in the space under the title.
+                .padding(.bottom, root.note.isEmpty && !isNoteFocused ? -Self.emptyNoteRoom : 0)
             }
             // Lines up with the bullets of the top-level rows below.
             .padding(.horizontal, 35)
@@ -388,6 +517,9 @@ private struct ZoomHeader: View {
             .onHover { isHovered = $0 }
         }
     }
+
+    /// What a note of one line adds to the header.
+    private static var emptyNoteRoom: CGFloat { RowStyle.pageNoteLineHeight + PageHeader.gap }
 
     private func crumb(_ title: String, target: UUID?) -> some View {
         CrumbButton(store: store, title: title, target: target)
@@ -406,7 +538,7 @@ private struct CrumbButton: View {
     let target: UUID?
     @State private var isTargeted = false
 
-    private static let rowDrag = UTType(importedAs: "com.faizmokh.aras.row-drag")
+    private static let rowDrag = UTType(exportedAs: "com.faizmokh.aras.row-drag")
 
     var body: some View {
         Button(title) { store.zoomRootID = target }
@@ -450,5 +582,12 @@ private struct CrumbStyle: ButtonStyle {
                 .contentShape(Rectangle())
                 .onHover { isHovered = $0 }
         }
+    }
+}
+
+/// The calendar-page symbol that shows the day of the month, as "28.calendar".
+enum TodaySymbol {
+    static func name(for date: Date = .now) -> String {
+        "\(Calendar.current.component(.day, from: date)).calendar"
     }
 }

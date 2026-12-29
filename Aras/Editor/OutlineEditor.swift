@@ -12,6 +12,9 @@ struct OutlineEditor: NSViewRepresentable {
     var showsToday = false
     /// Room above the first row. More of it when the rows start under the toolbar.
     var topInset: CGFloat = 8
+    /// The page's title and what goes with it. It lies above the first row
+    /// and scrolls away with the rows.
+    var header: AnyView?
 
     func makeCoordinator() -> OutlineEditorController {
         OutlineEditorController(store: store)
@@ -22,20 +25,7 @@ struct OutlineEditor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
-        if nsView.contentInsets.top != topInset {
-            // Stays at the top if it was there, so the first row keeps clear of the toolbar.
-            let wasAtTop = nsView.contentView.bounds.minY <= -nsView.contentInsets.top + 1
-            nsView.automaticallyAdjustsContentInsets = false
-            nsView.contentInsets.top = topInset
-            if wasAtTop {
-                // After this pass of layout, which would put the old position back.
-                let inset = topInset
-                DispatchQueue.main.async {
-                    nsView.contentView.scroll(to: NSPoint(x: 0, y: -inset))
-                    nsView.reflectScrolledClipView(nsView.contentView)
-                }
-            }
-        }
+        context.coordinator.setHeader(header, rowInset: topInset)
         context.coordinator.show(root: rootID, query: query, today: showsToday)
     }
 
@@ -51,7 +41,7 @@ struct OutlineEditor: NSViewRepresentable {
 /// key commands into outline operations.
 @MainActor
 final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableViewDelegate, RowCellDelegate {
-    let scrollView = NSScrollView()
+    let scrollView = OutlineScrollView()
 
     let tableView = OutlineTableView()
     let store: OutlineStore
@@ -76,6 +66,9 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     /// Every row Today has listed since it opened. They stay listed once
     /// completed or rescheduled, so a row never vanishes while it is edited.
     private var keptInToday: Set<UUID> = []
+    /// Finished tasks that stay on the page although Settings hides them: the
+    /// ones ticked since the page opened, so a tick can be taken back.
+    private var keptCompleted: Set<UUID> = []
     /// The group title above a row in Today, for the first row of each group.
     private var sectionTitles: [UUID: String] = [:]
     /// How many tasks in each group of Today are still to do, by the group's first row.
@@ -98,6 +91,11 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
     var shiftClickAnchor: UUID?
     /// Cells of rows that went when the list got shorter, ready to be used again.
     private var spareCells: [RowCellView] = []
+    /// Draws the page header above the first row, inside the scroll view.
+    private let headerHost = NSHostingView(rootView: AnyView(EmptyView()))
+    private var hasHeader = false
+    private var headerHeight: CGFloat = 0
+    private var rowInset: CGFloat = 8
 
     init(store: OutlineStore) {
         self.store = store
@@ -121,6 +119,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         tableView.draggingDestinationFeedbackStyle = .none
         tableView.registerForDraggedTypes([.outlineRowDrag])
 
+        // When Settings builds the editor again, the caret goes back to its row.
+        let earlierFocus = store.focusProvider?()?.id
         store.focusProvider = { [weak self] in self?.currentFocus() }
         store.onRestore = { [weak self] focus in self?.didRestore(focus: focus) }
         store.onRemoteChange = { [weak self] focus in self?.didChangeRemotely(focus: focus) }
@@ -135,12 +135,21 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             focus(first.id, caret: 0)
         }
         store.onDayChanged = { [weak self] in self?.dayChanged() }
-        focusAfterZoom = store.firstFocus
+        focusAfterZoom = earlierFocus ?? store.firstFocus
 
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = false
+        scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 24, right: 0)
+
+        // Beside the table in the clip view, so it scrolls with the rows. Its
+        // size is set by hand, and the title bar does not push its contents down.
+        headerHost.sizingOptions = []
+        headerHost.safeAreaRegions = []
+        headerHost.isHidden = true
+        scrollView.contentView.addSubview(headerHost)
+        scrollView.insetView = headerHost
 
         emptyLabel.font = .systemFont(ofSize: 13)
         emptyLabel.textColor = .secondaryLabelColor
@@ -149,8 +158,123 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         scrollView.addSubview(emptyLabel)
         scrollView.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(
-            self, selector: #selector(placeEmptyLabel), name: NSView.frameDidChangeNotification, object: scrollView
+            self, selector: #selector(scrollViewDidResize), name: NSView.frameDidChangeNotification, object: scrollView
         )
+    }
+
+    /// Sets what is above the first row: the page header, if any, and then
+    /// `rowInset` of room.
+    func setHeader(_ header: AnyView?, rowInset: CGFloat) {
+        self.rowInset = rowInset
+        hasHeader = header != nil
+        headerHost.isHidden = header == nil
+        if let header {
+            headerHost.rootView = AnyView(
+                header
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [weak self] height in
+                        self?.headerHeight = height
+                        self?.placeHeader()
+                    }
+                    .frame(maxHeight: .infinity, alignment: .top)
+            )
+        } else {
+            headerHost.rootView = AnyView(EmptyView())
+        }
+        placeHeader()
+    }
+
+    /// Puts the header right above the first row and makes room for it.
+    private func placeHeader() {
+        let height = hasHeader ? ceil(headerHeight) : 0
+        let frame = NSRect(x: 0, y: -height - rowInset, width: scrollView.contentView.bounds.width, height: height)
+        if headerHost.frame != frame {
+            headerHost.frame = frame
+        }
+        let inset = height + rowInset
+        guard scrollView.contentInsets.top != inset else { return }
+        // Stays at the top if it was there, so the page keeps clear of the toolbar.
+        let wasAtTop = scrollView.contentView.bounds.minY <= -scrollView.contentInsets.top + 1
+        scrollView.contentInsets.top = inset
+        placeEmptyLabel()
+        if wasAtTop {
+            scrollToTop()
+            // And again after this pass of layout, which would put the old position back.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, scrollView.contentInsets.top == inset else { return }
+                scrollToTop()
+            }
+        }
+    }
+
+    /// Where the rows of the next page are now, on the way into a row or back
+    /// out of one: how high in the window, and how many levels they shift.
+    private struct Rise {
+        /// The top of the first row the two pages share, in the window.
+        var top: CGFloat
+        /// Levels the rows move to the left. Below zero on the way out.
+        var levels: Int
+    }
+
+    /// Nil unless the page turns into one of its own rows that is on screen,
+    /// or back out to the page that holds it.
+    private func riseStart(to root: UUID?) -> Rise? {
+        guard hasLoaded, tableView.window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              root != rootID else { return nil }
+        func top(ofRowAt y: CGFloat) -> CGFloat {
+            tableView.convert(NSPoint(x: 0, y: y), to: nil).y
+        }
+        if let root, let row = rowIndex(of: root), tableView.rows(in: tableView.visibleRect).contains(row) {
+            // In: the rows under the one that was clicked become the page.
+            return Rise(top: top(ofRowAt: tableView.rect(ofRow: row).maxY), levels: rows[row].depth + 1)
+        }
+        if let old = rootID, store.outline[old] != nil, !rows.isEmpty,
+           root.map({ store.outline.hasAncestor(of: old, in: [$0]) }) ?? true {
+            // Out: the page's rows go back under their row, wherever it turns out to be.
+            return Rise(top: top(ofRowAt: tableView.rect(ofRow: 0).minY), levels: 0)
+        }
+        return nil
+    }
+
+    /// The new page comes from where its rows were on the old one: the row
+    /// that was clicked rises into the title as its children slide out to the
+    /// margin under it, and the other way round on the way back.
+    private func rise(from start: Rise, leaving oldRoot: UUID?) {
+        var levels = start.levels
+        var end = tableView.convert(NSPoint(x: 0, y: tableView.rect(ofRow: 0).minY), to: nil).y
+        if levels == 0 {
+            guard let oldRoot, let row = rowIndex(of: oldRoot),
+                  tableView.rows(in: tableView.visibleRect).contains(row) else { return }
+            levels = -(rows[row].depth + 1)
+            end = tableView.convert(NSPoint(x: 0, y: tableView.rect(ofRow: row).maxY), to: nil).y
+        } else if headerHeight == 0 {
+            // The header of a first page is not measured yet. It will push the rows down by about this much.
+            end -= 100
+        }
+        // The window counts from the bottom, and the layer of the rows from the top.
+        let drop = end - start.top
+        guard abs(drop) <= 900, let layer = scrollView.contentView.layer else { return }
+        let duration = 0.26
+        let travel = CABasicAnimation(keyPath: "transform.translation.y")
+        travel.fromValue = drop
+        travel.toValue = 0
+        travel.isAdditive = true
+        travel.duration = duration
+        travel.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+        layer.add(travel, forKey: "rise")
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            (rowView.view(atColumn: 0) as? RowCellView)?.glide(by: -CGFloat(levels) * RowCellView.indentWidth, duration: duration)
+        }
+    }
+
+    private func scrollToTop() {
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: -scrollView.contentInsets.top))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    @objc private func scrollViewDidResize() {
+        placeHeader()
+        placeEmptyLabel()
     }
 
     /// Shows the children of `root`, filtered by `query`, or the Today list.
@@ -167,6 +291,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             self.query = query
             search = OutlineSearch(query)
             keptWhileSearching = []
+            keptCompleted = []
             setSelection(nil)
             if !rootChanged {
                 // The search field has the keyboard, so leave the caret alone
@@ -192,8 +317,11 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
         guard rootChanged else { return }
         hasLoaded = true
+        keptCompleted = []
         setSelection(nil)
         focusAfterSearch = false
+        let oldRoot = rootID
+        let rise = modeChanged || showsToday || !query.isEmpty ? nil : riseStart(to: root)
         if let old = rootID, old != root {
             removePlaceholder(under: old)
         }
@@ -203,6 +331,11 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             store.update(undo: .none) { $0.insert(parent: root) }
         }
         reload(everyRow: true)
+        // Another page starts at its header, wherever the last one was scrolled to.
+        scrollToTop()
+        if let rise {
+            self.rise(from: rise, leaving: oldRoot)
+        }
         let wanted = focusAfterZoom
         focusAfterZoom = nil
         // Coming back from Today, the caret returns to the task it was in.
@@ -289,9 +422,10 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
 
     /// Keeps the empty note under the title, at the left of the centred column.
     /// The scroll view is sized by SwiftUI, so this is set by hand.
-    @objc private func placeEmptyLabel() {
+    private func placeEmptyLabel() {
         let inset = max(0, floor((scrollView.bounds.width - RowStyle.columnWidth) / 2))
-        let y: CGFloat = scrollView.isFlipped ? 12 : scrollView.bounds.height - 12 - emptyLabel.frame.height
+        let top = scrollView.contentInsets.top + 4
+        let y: CGFloat = scrollView.isFlipped ? top : scrollView.bounds.height - top - emptyLabel.frame.height
         emptyLabel.setFrameOrigin(NSPoint(x: inset + 35, y: y))
     }
 
@@ -416,6 +550,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             hasChildren: store.outline.hasChildren(node.id),
             meta: meta,
             search: search,
+            isContext: !search.isEmpty && !keptWhileSearching.contains(node.id)
+                && !store.outline.matches(node.id, search),
             isNoteOpen: node.id == openNoteID,
             hasGapAbove: hasGapAbove(row: row),
             isFirstChild: row > 0 && rows[row - 1].depth < rows[row].depth,
@@ -496,7 +632,7 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
                 sectionCounts[first] = due.today.count { store.outline[$0]?.isCompleted == false }
             }
         } else if search.isEmpty {
-            rows = store.outline.visibleRows(root: rootID)
+            rows = withoutCompleted(store.outline.visibleRows(root: rootID), since: everyRow ? [] : old)
         } else {
             if let id {
                 keptWhileSearching.insert(id)
@@ -519,15 +655,45 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
         }
     }
 
+    /// Leaves finished tasks out, with the rows under them, if Settings says
+    /// so. A search still finds them.
+    private func withoutCompleted(_ all: [Outline.Row], since old: [Outline.Row]) -> [Outline.Row] {
+        guard AppSettings.shared.completedTasks == .hide else { return all }
+        for row in old where store.outline[row.id]?.isCompleted == true {
+            keptCompleted.insert(row.id)
+        }
+        var shown: [Outline.Row] = []
+        var hiddenDepth: Int?
+        for row in all {
+            if let depth = hiddenDepth {
+                if row.depth > depth { continue }
+                hiddenDepth = nil
+            }
+            if store.outline[row.id]?.isCompleted == true, !keptCompleted.contains(row.id) {
+                hiddenDepth = row.depth
+                continue
+            }
+            shown.append(row)
+        }
+        // A page with nothing left to do still needs a row to type into.
+        return shown.isEmpty ? all : shown
+    }
+
     /// Set as a row is folded or opened, for the change that follows.
     var slidesNextChange = false
+    /// Set before a change the rows should not glide to, such as a drop: the
+    /// rows were already carried to where they land.
+    var jumpsNextChange = false
 
     /// Brings the table from `old` to `rows`. An edit changes one run of rows
     /// and leaves the rows before and after it alone, so that run is taken
     /// out and the run that replaces it is put in.
     private func applyChanges(from old: [Outline.Row]) {
-        let slides = slidesNextChange && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let moves = tableView.window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let slides = slidesNextChange && moves
+        let glides = moves && !jumpsNextChange
         slidesNextChange = false
+        jumpsNextChange = false
         let shared = min(old.count, rows.count)
         var prefix = 0
         while prefix < shared, old[prefix].id == rows[prefix].id {
@@ -545,19 +711,87 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             replaceRows(from: old)
             return
         }
-        if !removed.isEmpty || !inserted.isEmpty {
-            // Children slide under their parent as it folds, and out as it opens.
-            let isFold = slides && removed.isEmpty != inserted.isEmpty
+        if slides, removed.isEmpty != inserted.isEmpty {
+            fold(removed: removed, inserted: inserted)
+        } else if glides, let steps = Self.trades(from: old[removed], to: rows[inserted]) {
+            // Rows that only changed places slide past each other.
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = isFold ? 0.2 : 0
+                context.duration = 0.2
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+                tableView.beginUpdates()
+                for step in steps {
+                    tableView.moveRow(at: step.from, to: step.to)
+                }
+                tableView.endUpdates()
+            }
+        } else if !removed.isEmpty || !inserted.isEmpty {
+            // One row that comes or goes: the rows below make room for it, or close up.
+            let isOne = glides && removed.count + inserted.count == 1
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = isOne ? 0.14 : 0
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 tableView.beginUpdates()
-                tableView.removeRows(at: IndexSet(integersIn: removed), withAnimation: isFold ? [.effectFade, .slideUp] : [])
-                tableView.insertRows(at: IndexSet(integersIn: inserted), withAnimation: isFold ? [.effectFade, .slideDown] : [])
+                tableView.removeRows(at: IndexSet(integersIn: removed), withAnimation: isOne ? .effectFade : [])
+                tableView.insertRows(at: IndexSet(integersIn: inserted), withAnimation: isOne ? .effectFade : [])
                 tableView.endUpdates()
+            }
+            if isOne, let row = inserted.first {
+                (tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? RowCellView)?.springBullet()
             }
         }
         reconfigureRowsOnScreen()
+    }
+
+    /// Children slide under their parent as it folds, and out as it opens.
+    /// They go one after another from the bottom and come back from the top,
+    /// so the fold reads as a direction.
+    private func fold(removed: Range<Int>, inserted: Range<Int>) {
+        let duration = 0.22
+        func cells(in range: Range<Int>) -> [RowCellView] {
+            range.compactMap { tableView.view(atColumn: 0, row: $0, makeIfNecessary: false) as? RowCellView }
+        }
+        /// The time between one row and the next, which shrinks so that many rows still fit.
+        func step(_ count: Int) -> CFTimeInterval {
+            min(0.03, (duration - 0.14) / Double(max(count - 1, 1)))
+        }
+        let leaving = cells(in: removed)
+        for (index, cell) in leaving.enumerated() {
+            cell.cascade(delay: step(leaving.count) * Double(leaving.count - 1 - index), isLeaving: true)
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.7, 0.2, 1)
+            tableView.beginUpdates()
+            tableView.removeRows(at: IndexSet(integersIn: removed), withAnimation: .slideUp)
+            tableView.insertRows(at: IndexSet(integersIn: inserted), withAnimation: .slideDown)
+            tableView.endUpdates()
+        } completionHandler: {
+            MainActor.assumeIsolated {
+                leaving.forEach { $0.endCascade() }
+            }
+        }
+        let arriving = cells(in: inserted)
+        for (index, cell) in arriving.enumerated() {
+            cell.cascade(delay: 0.04 + step(arriving.count) * Double(index), isLeaving: false)
+        }
+    }
+
+    /// The moves that turn one run of rows into another with the same rows in
+    /// it, each given as the table counts rows while the moves are made.
+    /// Nil if the runs differ in more than their order.
+    private static func trades(
+        from old: ArraySlice<Outline.Row>, to new: ArraySlice<Outline.Row>
+    ) -> [(from: Int, to: Int)]? {
+        guard old.count == new.count, old.count > 1, old.count <= 60 else { return nil }
+        var order = old.map(\.id)
+        guard Set(order) == Set(new.map(\.id)) else { return nil }
+        var steps: [(from: Int, to: Int)] = []
+        for (index, row) in new.enumerated() where order[index] != row.id {
+            guard let found = order[index...].firstIndex(of: row.id) else { return nil }
+            order.insert(order.remove(at: found), at: index)
+            steps.append((old.startIndex + found, old.startIndex + index))
+        }
+        return steps
     }
 
     /// A row that stayed may still look different: its text, its depth, its
@@ -579,8 +813,8 @@ final class OutlineEditorController: NSObject, NSTableViewDataSource, NSTableVie
             tableView.updateConstraintsForSubtreeIfNeeded()
             let glides = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = glides ? 0.16 : 0
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                context.duration = glides ? 0.22 : 0
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.7, 0.2, 1)
                 tableView.noteHeightOfRows(withIndexesChanged: changed)
             }
         }

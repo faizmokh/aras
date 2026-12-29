@@ -37,7 +37,7 @@ protocol RowCellDelegate: AnyObject {
 /// the note under it.
 final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHandling {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("RowCell")
-    private static let indentWidth: CGFloat = 24
+    static let indentWidth: CGFloat = 24
 
     let rowTextView = RowTextView.make()
     weak var delegate: RowCellDelegate?
@@ -84,7 +84,44 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         didSet {
             if isRowSelected != oldValue {
                 needsDisplay = true
+                if !isRowSelected {
+                    endPour()
+                }
             }
+        }
+    }
+    /// While the band of a row that just joined the selection runs across it:
+    /// from which side, and since when.
+    private var pour: (fromTop: Bool, start: CFTimeInterval)?
+    private var pourTimer: Timer?
+    private static let pourDuration: CFTimeInterval = 0.05
+
+    /// The band runs into the row from the side the selection came from, so
+    /// a selection that grows row by row reads as one movement.
+    func pourSelection(fromTop: Bool) {
+        guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        endPour()
+        pour = (fromTop, CACurrentMediaTime())
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let pour = self.pour else { return }
+                self.needsDisplay = true
+                if CACurrentMediaTime() - pour.start >= Self.pourDuration {
+                    self.endPour()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pourTimer = timer
+        needsDisplay = true
+    }
+
+    private func endPour() {
+        pourTimer?.invalidate()
+        pourTimer = nil
+        if pour != nil {
+            pour = nil
+            needsDisplay = true
         }
     }
     /// Whether the row is the first or the last of a block of selected rows.
@@ -129,6 +166,8 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     /// The band that fades away after the row was dropped.
     private var flashBand: NSView?
     private var search = OutlineSearch()
+    /// True for a row a filter shows only because a row under it matched.
+    private var isContext = false
     private var shown: Shown?
 
     /// Everything a row draws from. Two equal values draw the same row.
@@ -138,6 +177,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         var hasChildren: Bool
         var meta: RowMeta
         var search: OutlineSearch
+        var isContext: Bool
         var sectionTitle: String?
         var sectionCount: Int?
         var crumb: String?
@@ -169,6 +209,11 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             guard let self else { return }
             bulletDisc.setShown(isHovered)
             bullet.contentTintColor = isHovered ? .labelColor : bulletTint
+        }
+        bullet.onPress = { [weak self] isPressed in
+            guard let self else { return }
+            bulletDisc.showPress(isPressed)
+            bullet.showPress(isPressed)
         }
         bullet.onDrag = { [weak self] event in
             guard let self else { return }
@@ -271,6 +316,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         hasChildren: Bool,
         meta rowMeta: RowMeta,
         search: OutlineSearch = OutlineSearch(),
+        isContext: Bool = false,
         sectionTitle: String? = nil,
         sectionCount: Int? = nil,
         sectionIsUrgent: Bool = false,
@@ -286,6 +332,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             hasChildren: hasChildren,
             meta: rowMeta,
             search: search,
+            isContext: isContext,
             sectionTitle: sectionTitle,
             sectionCount: sectionCount,
             crumb: crumbText,
@@ -333,6 +380,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         if nodeID != node.id {
             bullet.endHover()
             endSweep()
+            endCascade()
         } else if isCompleted != node.isCompleted, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             // The check comes and goes softly when a task is ticked in place.
             let fade = CATransition()
@@ -341,7 +389,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
             bullet.layer?.add(fade, forKey: "check")
             if node.isCompleted {
-                landCheck()
+                drawTick()
             }
             sweeps = window != nil
             endSweep()
@@ -350,18 +398,33 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         }
         nodeID = node.id
         self.search = search
+        self.isContext = isContext
         isCompleted = node.isCompleted
+        let moves = isSameRow && window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let indent = CGFloat(depth - self.depth) * Self.indentWidth
         self.depth = depth
         self.isFirstChild = isFirstChild
         self.nextDepth = nextDepth
         showsHalo = node.kind == .bullet && node.isCollapsed && hasChildren
         meta.set(rowMeta, animated: isSameRow)
         updateInsets()
+        if moves, indent != 0 {
+            glide(by: indent)
+        }
         needsDisplay = true
 
         if disclosure.isHidden == hasChildren {
             disclosure.isHidden = !hasChildren
             updateTrackingAreas()
+            if moves, hasChildren {
+                // The arrow of a row that just got its first child.
+                let appear = CABasicAnimation(keyPath: "opacity")
+                appear.fromValue = 0
+                appear.toValue = 1
+                appear.duration = 0.15
+                appear.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                disclosure.layer?.add(appear, forKey: "appear")
+            }
         }
         Self.set(symbol(node.isCollapsed ? "chevron.right" : "chevron.down", size: 9), tint: nil, on: disclosure)
         if isSameRow, hasChildren, isCollapsed != node.isCollapsed {
@@ -372,7 +435,8 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         bullet.zoomsOnClick = node.kind == .bullet
         switch node.kind {
         case .bullet:
-            bulletTint = node.isCollapsed && hasChildren ? .labelColor : RowStyle.glyph
+            bulletTint = isContext ? RowStyle.contextGlyph
+                : node.isCollapsed && hasChildren ? .labelColor : RowStyle.glyph
             Self.set(symbol("circle.fill", size: 5), tint: bullet.isHovered ? .labelColor : bulletTint, on: bullet)
         case .task:
             bulletTint = node.isCompleted ? .controlAccentColor : RowStyle.glyph
@@ -422,6 +486,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
                     context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     noteTextView.animator().alphaValue = 1
                 }
+                unroll(noteTextView)
             } else {
                 noteTextView.alphaValue = 1
             }
@@ -521,6 +586,43 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         noteTextView.invalidateIntrinsicContentSize()
     }
 
+    /// The first line of a note that opens is where the closed line was. The
+    /// lines under it come one after another, as if the note were unrolled.
+    private func unroll(_ view: NSView) {
+        guard let layer = view.layer else { return }
+        let height = RowStyle.noteLineHeight
+        let lines = 8
+        let now = layer.convertTime(CACurrentMediaTime(), from: nil)
+        let mask = CALayer()
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak layer, weak mask] in
+            if let layer, layer.mask === mask {
+                layer.mask = nil
+            }
+        }
+        for line in 0..<lines {
+            // A text view's layer counts from the top, as the view does. The
+            // last part takes every line further down.
+            let part = CALayer()
+            part.backgroundColor = .black
+            part.frame = CGRect(
+                x: -100, y: CGFloat(line) * height, width: 10_000, height: line == lines - 1 ? 100_000 : height
+            )
+            mask.addSublayer(part)
+            guard line > 0 else { continue }
+            let appear = CABasicAnimation(keyPath: "opacity")
+            appear.fromValue = 0
+            appear.toValue = 1
+            appear.beginTime = now + 0.04 + 0.06 * Double(line - 1)
+            appear.duration = 0.14
+            appear.fillMode = .backwards
+            appear.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            part.add(appear, forKey: "appear")
+        }
+        layer.mask = mask
+        CATransaction.commit()
+    }
+
     private static let noteGap: CGFloat = 1
     private static let oneLine: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
@@ -535,7 +637,9 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         let hasBold = (isHeading || isParent)
             && InlineMarkdown.spans(in: storage.string).contains { $0.style == .bold }
         var emphasis = RowStyle.Emphasis.none
-        if isHeading {
+        if isContext {
+            // Stays light, so the rows that matched are the ones that stand out.
+        } else if isHeading {
             emphasis = hasBold ? .plainHeading : .heading
         } else if isParent, !hasBold {
             emphasis = .parent
@@ -544,13 +648,16 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             to: storage,
             isCompleted: isCompleted,
             emphasis: emphasis,
+            isDimmed: isContext,
             showsMarkers: rowTextView.showsMarkers,
             highlights: search.ranges(in: storage.string)
         )
         if isSweeping {
             storage.removeAttribute(.strikethroughStyle, range: NSRange(location: 0, length: storage.length))
         }
-        rowTextView.typingAttributes = RowStyle.baseAttributes(isCompleted: isCompleted, emphasis: emphasis)
+        rowTextView.typingAttributes = RowStyle.baseAttributes(
+            isCompleted: isCompleted, emphasis: emphasis, isDimmed: isContext
+        )
         rowTextView.invalidateIntrinsicContentSize()
     }
 
@@ -582,21 +689,89 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     private var isSweeping = false
     private var sweepLayer: CAShapeLayer?
 
-    /// The check lands a little large and settles.
-    private func landCheck() {
+    private static let settle = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+    /// How long the tick takes to be drawn, which the line through the words waits for.
+    private static let tickDuration: CFTimeInterval = 0.2
+
+    /// The tick is drawn from left to right, as a pen would. The image is
+    /// already the ticked one, so a patch of its own colour covers the tick
+    /// and draws back to the right.
+    private func drawTick() {
         guard let layer = bullet.layer else { return }
+        let cover = CALayer()
+        cover.anchorPoint = CGPoint(x: 1, y: 0.5)
+        cover.bounds = CGRect(x: 0, y: 0, width: 10, height: 9)
+        cover.position = CGPoint(x: bullet.bounds.midX + 5, y: bullet.bounds.midY)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            cover.backgroundColor = NSColor.controlAccentColor.cgColor
+        }
+        layer.addSublayer(cover)
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak cover] in
+            cover?.removeFromSuperlayer()
+        }
+        let draw = CABasicAnimation(keyPath: "bounds.size.width")
+        draw.fromValue = 10
+        draw.toValue = 0
+        draw.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + 0.06
+        draw.duration = Self.tickDuration
+        draw.fillMode = .both
+        draw.isRemovedOnCompletion = false
+        draw.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.7, 0.2, 1)
+        cover.add(draw, forKey: "draw")
+        CATransaction.commit()
+    }
+
+    /// The bullet of a row that was just made grows in with a small bounce.
+    func springBullet() {
+        guard let layer = bullet.layer, window != nil else { return }
         let center = CGPoint(x: bullet.bounds.midX, y: bullet.bounds.midY)
         func scaled(_ scale: CGFloat) -> CATransform3D {
             var transform = CATransform3DMakeTranslation(center.x, center.y, 0)
             transform = CATransform3DScale(transform, scale, scale, 1)
             return CATransform3DTranslate(transform, -center.x, -center.y, 0)
         }
-        let land = CAKeyframeAnimation(keyPath: "transform")
-        land.values = [scaled(0.7), scaled(1.1), scaled(1)]
-        land.keyTimes = [0, 0.6, 1]
-        land.duration = 0.18
-        land.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
-        layer.add(land, forKey: "land")
+        let spring = CAKeyframeAnimation(keyPath: "transform")
+        spring.values = [scaled(0.3), scaled(1.18), scaled(0.96), scaled(1)]
+        spring.keyTimes = [0, 0.45, 0.75, 1]
+        spring.duration = 0.3
+        spring.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(spring, forKey: "spring")
+    }
+
+    /// The row slides to its new depth from where it was, `distance` to the left of it.
+    func glide(by distance: CGFloat, duration: CFTimeInterval = 0.18) {
+        let slide = CABasicAnimation(keyPath: "transform.translation.x")
+        slide.fromValue = -distance
+        slide.toValue = 0
+        slide.isAdditive = true
+        slide.duration = duration
+        slide.timingFunction = Self.settle
+        let parts: [NSView?] = [disclosure, bullet, bulletDisc, rowTextView, notePreview, noteTextView]
+        for part in parts {
+            part?.layer?.add(slide, forKey: "glide")
+        }
+    }
+
+    /// One row of a group that is folded away or opened: it fades `delay`
+    /// after the others before it, so the rows go and come one by one.
+    func cascade(delay: CFTimeInterval, isLeaving: Bool) {
+        guard let layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = isLeaving ? 1 : 0
+        fade.toValue = isLeaving ? 0 : 1
+        fade.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
+        fade.duration = 0.14
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        // A row that left stays away until the table has taken it out.
+        fade.fillMode = isLeaving ? .forwards : .backwards
+        fade.isRemovedOnCompletion = !isLeaving
+        layer.add(fade, forKey: "cascade")
+    }
+
+    func endCascade() {
+        layer?.removeAnimation(forKey: "cascade")
     }
 
     /// Draws the line through the words from left to right as a task is
@@ -606,20 +781,28 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             isSweeping = false
             return
         }
-        let duration = 0.22
+        // The line follows on from the tick, and goes back faster than it came.
+        let duration = isCompleting ? 0.28 : 0.16
+        let wait = isCompleting ? Self.tickDuration : 0
+        let timing = isCompleting ? Self.settle : CAMediaTimingFunction(name: .easeIn)
+        let start = layer.convertTime(CACurrentMediaTime(), from: nil) + wait
         let fade = CATransition()
         fade.type = .fade
+        fade.beginTime = rowTextView.layer?.convertTime(CACurrentMediaTime(), from: nil).advanced(by: wait) ?? 0
+        fade.fillMode = .backwards
         fade.duration = duration
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         rowTextView.layer?.add(fade, forKey: "completed")
 
-        // Where the text's own line is: through the middle of the small letters.
-        let drop = (font.ascender + font.descender) / 2 - font.xHeight / 2
+        // Where the text's own line is: through the middle of the small
+        // letters, which sit above the line's baseline by as much as the row raises them.
+        let raise = rowTextView.typingAttributes[.baselineOffset] as? CGFloat ?? 0
+        let rise = raise + font.xHeight / 2
         let path = CGMutablePath()
-        for rect in rowTextView.lineRects() {
-            let y = rect.midY + (rowTextView.isFlipped ? -drop : drop)
-            path.move(to: convert(NSPoint(x: rect.minX, y: y), from: rowTextView))
-            path.addLine(to: convert(NSPoint(x: rect.maxX, y: y), from: rowTextView))
+        for line in rowTextView.lineBaselines() {
+            let y = line.y + (rowTextView.isFlipped ? -rise : rise)
+            path.move(to: convert(NSPoint(x: line.minX, y: y), from: rowTextView))
+            path.addLine(to: convert(NSPoint(x: line.maxX, y: y), from: rowTextView))
         }
         let line = CAShapeLayer()
         line.frame = bounds
@@ -641,8 +824,10 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
         let draw = CABasicAnimation(keyPath: "strokeEnd")
         draw.fromValue = isCompleting ? 0 : 1
         draw.toValue = isCompleting ? 1 : 0
+        draw.beginTime = start
+        draw.fillMode = .backwards
         draw.duration = duration
-        draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        draw.timingFunction = timing
         line.add(draw, forKey: "draw")
         CATransaction.commit()
     }
@@ -661,7 +846,7 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
     private static let edge: CGFloat = 12
     private static let disclosureWidth: CGFloat = 16
     private static let bulletWidth: CGFloat = 20
-    private static let firstLineCenter = RowStyle.topPadding + RowStyle.lineHeight / 2
+    private static var firstLineCenter: CGFloat { RowStyle.topPadding + RowStyle.lineHeight / 2 }
     private static let sectionHeight: CGFloat = 32
     private static let crumbHeight: CGFloat = 17
     /// How far a text view's text starts in from its own edge.
@@ -743,7 +928,17 @@ final class RowCellView: NSTableCellView, NSTextViewDelegate, RowTextViewKeyHand
             let band = NSRect(
                 x: inset + 8, y: 0, width: bounds.width - 2 * inset - 16, height: bounds.height - extraTop
             )
-            Self.band(band, topRadius: startsSelection ? 6 : 0, bottomRadius: endsSelection ? 6 : 0).fill()
+            let shape = Self.band(band, topRadius: startsSelection ? 6 : 0, bottomRadius: endsSelection ? 6 : 0)
+            if let pour {
+                // Only as much of the band as has run in so far. The view counts from the bottom.
+                let part = band.height * min((CACurrentMediaTime() - pour.start) / Self.pourDuration, 1)
+                NSGraphicsContext.saveGraphicsState()
+                NSRect(x: band.minX, y: pour.fromTop ? band.maxY - part : band.minY, width: band.width, height: part).clip()
+                shape.fill()
+                NSGraphicsContext.restoreGraphicsState()
+            } else {
+                shape.fill()
+            }
         }
 
         if isDropParent {

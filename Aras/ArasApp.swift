@@ -1,13 +1,22 @@
 import OutlineCore
 import SwiftUI
+#if DIRECT_DISTRIBUTION
+import Sparkle
+#endif
 
 @main
 struct ArasApp: App {
     @State private var store: OutlineStore
     @State private var sync: CloudSync
+    #if DIRECT_DISTRIBUTION
+    private let updates = SPUStandardUpdaterController(
+        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil
+    )
+    #endif
 
     init() {
         let store = OutlineStore()
+        store.openLaunchPlace()
         _store = State(initialValue: store)
         let sync = CloudSync(store: store)
         _sync = State(initialValue: sync)
@@ -24,10 +33,44 @@ struct ArasApp: App {
         .defaultSize(width: 860, height: 720)
         .windowToolbarStyle(.unifiedCompact)
         .commands {
+            #if DIRECT_DISTRIBUTION
+            CommandGroup(after: .appInfo) {
+                CheckForUpdates(updater: updates.updater)
+            }
+            #endif
             OutlineCommands(store: store, sync: sync)
         }
+
+        Settings {
+            SettingsView(store: store, sync: sync, automaticUpdates: automaticUpdates)
+        }
+    }
+
+    private var automaticUpdates: Binding<Bool>? {
+        #if DIRECT_DISTRIBUTION
+        let updater = updates.updater
+        return Binding(
+            get: { updater.automaticallyChecksForUpdates },
+            set: { updater.automaticallyChecksForUpdates = $0 }
+        )
+        #else
+        return nil
+        #endif
     }
 }
+
+#if DIRECT_DISTRIBUTION
+private struct CheckForUpdates: View {
+    let updater: SPUUpdater
+    @State private var canCheck = false
+
+    var body: some View {
+        Button("Check for Updates…") { updater.checkForUpdates() }
+            .disabled(!canCheck)
+            .onReceive(updater.publisher(for: \.canCheckForUpdates)) { canCheck = $0 }
+    }
+}
+#endif
 
 /// The Outline menu. Each item acts on the row that has the caret. The Today
 /// list is flat, so the items that change structure are off while it shows.
@@ -50,9 +93,13 @@ private struct OutlineCommands: Commands {
             Button("Import…") { store.chooseImport() }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
             Menu("Export") {
+                // The shortcut goes to the format chosen in Settings.
+                let preferred = AppSettings.shared.exportFormat
+                let shortcut = KeyboardShortcut("e", modifiers: [.command, .shift])
                 Button("Markdown…") { store.chooseExport(as: .markdown) }
-                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .keyboardShortcut(preferred == .markdown ? shortcut : nil)
                 Button("OPML…") { store.chooseExport(as: .opml) }
+                    .keyboardShortcut(preferred == .opml ? shortcut : nil)
             }
             Divider()
             Button("Restore from Backup…") { store.chooseBackup() }

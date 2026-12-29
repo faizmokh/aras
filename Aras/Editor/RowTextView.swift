@@ -101,8 +101,10 @@ final class RowTextView: NSTextView {
         view.textContainer?.heightTracksTextView = false
         view.font = RowStyle.font
         view.defaultParagraphStyle = RowStyle.paragraphStyle(lineHeight: RowStyle.lineHeight)
-        view.isAutomaticQuoteSubstitutionEnabled = false
-        view.isAutomaticDashSubstitutionEnabled = false
+        let settings = AppSettings.shared
+        view.isAutomaticQuoteSubstitutionEnabled = settings.usesSmartPunctuation
+        view.isAutomaticDashSubstitutionEnabled = settings.usesSmartPunctuation
+        view.isContinuousSpellCheckingEnabled = settings.checksSpelling
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         // The table holds a row at its last height with a priority of 500.
@@ -642,19 +644,25 @@ final class RowTextView: NSTextView {
         }
     }
 
-    /// Where the text of each line is, for a line drawn through it.
-    func lineRects() -> [NSRect] {
+    /// Each line of the text: where it starts and ends, and the baseline the
+    /// layout gave it, which is where its letters would sit if nothing raised them.
+    func lineBaselines() -> [(minX: CGFloat, maxX: CGFloat, y: CGFloat)] {
         guard let layoutManager = textLayoutManager else { return [] }
         let origin = textContainerOrigin
-        var rects: [NSRect] = []
-        layoutManager.ensureLayout(for: layoutManager.documentRange)
-        layoutManager.enumerateTextSegments(in: layoutManager.documentRange, type: .standard) { _, frame, _, _ in
-            if frame.width > 0 {
-                rects.append(frame.offsetBy(dx: origin.x, dy: origin.y))
+        var lines: [(minX: CGFloat, maxX: CGFloat, y: CGFloat)] = []
+        layoutManager.enumerateTextLayoutFragments(from: layoutManager.documentRange.location, options: [.ensuresLayout]) { fragment in
+            let frame = fragment.layoutFragmentFrame
+            for line in fragment.textLineFragments where line.typographicBounds.width > 0 {
+                let bounds = line.typographicBounds
+                lines.append((
+                    origin.x + frame.minX + bounds.minX,
+                    origin.x + frame.minX + bounds.maxX,
+                    origin.y + frame.minY + bounds.minY + line.glyphOrigin.y
+                ))
             }
             return true
         }
-        return rects
+        return lines
     }
 
     /// The highlight behind text a search matched, with rounded corners.

@@ -7,7 +7,7 @@ import OutlineCore
 /// input. It is there only with `-TestFolder`, so never for a real outline.
 ///
 ///     add TEXT · child PARENT|TEXT · set OLD|NEW · done TEXT · delete TEXT
-///     task TEXT|DAYS · fold TEXT · type TEXT · key CODE · today · zoom TEXT · undo · dump · status · on · off · deletezone · quit
+///     task TEXT|DAYS · fold TEXT · type TEXT · key CODE · today · zoom TEXT · scroll POINTS · undo · settings · dump · status · on · off · deletezone · quit
 @MainActor
 enum TestDriver {
     static func start(store: OutlineStore, sync: CloudSync) {
@@ -64,6 +64,18 @@ enum TestDriver {
         case "filter": store.applyFilter(first)
         case "today": store.toggleToday()
         case "zoom": store.zoomRootID = find(first)
+        case "scroll":
+            // Scrolls the outline down by this many points.
+            func find(_ view: NSView) -> NSScrollView? {
+                if let scroll = view as? NSScrollView, scroll.documentView is NSTableView { return scroll }
+                for sub in view.subviews { if let hit = find(sub) { return hit } }
+                return nil
+            }
+            if let scroll = NSApp.windows.lazy.compactMap({ $0.contentView.flatMap(find) }).first {
+                let clip = scroll.contentView
+                clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY + (Double(first) ?? 0)))
+                scroll.reflectScrolledClipView(clip)
+            } else { say("no outline") }
         case "undo": store.undoManager.undo()
         case "on": sync.turnOn()
         case "off": sync.turnOff()
@@ -126,6 +138,11 @@ enum TestDriver {
                 try? files.removeItem(at: URL.applicationSupportDirectory.appending(path: name))
             }
             say("folders left \((try? files.contentsOfDirectory(atPath: URL.applicationSupportDirectory.path)) ?? [])")
+        case "settings":
+            // Only the menu item knows how to open the window.
+            let item = NSApp.mainMenu?.items.first?.submenu?.items.first { $0.title.hasPrefix("Settings") }
+            if let item, let action = item.action { NSApp.sendAction(action, to: item.target, from: item) } else { say("no settings item") }
+        case "windows": for window in NSApp.windows where window.isVisible { say("WINDOW \(window.windowNumber) \(window.title)") }
         case "quit": NSApp.terminate(nil)
         default: say("what? \(line)")
         }

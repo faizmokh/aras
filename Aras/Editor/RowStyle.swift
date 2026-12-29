@@ -4,24 +4,90 @@ import OutlineCore
 /// Fonts, metrics and live Markdown styling for a row's text.
 @MainActor
 enum RowStyle {
-    static let font = NSFont.systemFont(ofSize: 14)
-    static let metaFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+    /// The sizes that follow from Settings, worked out once for each change there.
+    private struct Metrics {
+        let font: NSFont
+        let metaFont: NSFont
+        let noteFont: NSFont
+        let parentFont: NSFont
+        let headingFont: NSFont
+        let plainHeadingFont: NSFont
+        let lineHeight: CGFloat
+        let noteLineHeight: CGFloat
+        let rowHeight: CGFloat
+        let groupGap: CGFloat
+        let columnWidth: CGFloat
+        let completed: AppSettings.CompletedTasks
+
+        @MainActor init(_ settings: AppSettings) {
+            let size = CGFloat(settings.textSize)
+            func make(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+                let system = NSFont.systemFont(ofSize: size, weight: weight)
+                let design: NSFontDescriptor.SystemDesign
+                switch settings.typeface {
+                case .system: return system
+                case .serif: design = .serif
+                case .mono: design = .monospaced
+                case .family(let name):
+                    // The font manager counts weights its own way, and gives the nearest the family has.
+                    let managerWeight = weight == .semibold ? 8 : weight == .medium ? 6 : 5
+                    // A family that is no longer installed falls back to the system's.
+                    return NSFontManager.shared.font(withFamily: name, traits: [], weight: managerWeight, size: size) ?? system
+                }
+                return system.fontDescriptor.withDesign(design).flatMap { NSFont(descriptor: $0, size: size) } ?? system
+            }
+            /// Room for the tallest of the fonts, since some families need more than the usual line.
+            func height(_ usual: CGFloat, for fonts: NSFont...) -> CGFloat {
+                max(usual.rounded(), fonts.map { ($0.ascender - $0.descender + $0.leading).rounded(.up) }.max() ?? 0)
+            }
+            font = make(size)
+            metaFont = NSFont.monospacedDigitSystemFont(ofSize: size - 2.5, weight: .regular)
+            noteFont = make(size - 1.5)
+            parentFont = make(size, .medium)
+            headingFont = make(size + 1, .semibold)
+            plainHeadingFont = make(size + 1)
+            // 20 for text of 14, and 17 for a note of 12.5.
+            lineHeight = height(size * 10 / 7, for: font, parentFont, headingFont, plainHeadingFont)
+            noteLineHeight = height((size - 1.5) * 1.36, for: noteFont)
+            let isCompact = settings.rowSpacing == .compact
+            rowHeight = lineHeight + (isCompact ? 4 : 8)
+            groupGap = isCompact ? 10 : 16
+            columnWidth = settings.columnWidth.points
+            completed = settings.completedTasks
+        }
+    }
+
+    private static var cachedMetrics: Metrics?
+    private static var metrics: Metrics {
+        if let cachedMetrics { return cachedMetrics }
+        let metrics = Metrics(AppSettings.shared)
+        cachedMetrics = metrics
+        return metrics
+    }
+
+    /// Called when a choice in Settings changes any of the sizes or fonts here.
+    static func settingsChanged() {
+        cachedMetrics = nil
+    }
+
+    static var font: NSFont { metrics.font }
+    static var metaFont: NSFont { metrics.metaFont }
     /// For a note under its row. On the zoomed page a note is as large as the rows.
-    static let noteFont = NSFont.systemFont(ofSize: 12.5)
+    static var noteFont: NSFont { metrics.noteFont }
     /// The lines of a row are this far apart, so a row that wraps keeps the
     /// rhythm of the list.
-    static let lineHeight: CGFloat = 20
-    static let noteLineHeight: CGFloat = 17
-    static let pageNoteLineHeight: CGFloat = 21
+    static var lineHeight: CGFloat { metrics.lineHeight }
+    static var noteLineHeight: CGFloat { metrics.noteLineHeight }
+    static var pageNoteLineHeight: CGFloat { metrics.lineHeight + 1 }
     /// A one-line row is this tall, which sets the rhythm of the whole outline.
-    static let rowHeight: CGFloat = 28
-    static let topPadding = floor((rowHeight - lineHeight) / 2)
-    static let bottomPadding = rowHeight - lineHeight - topPadding
+    static var rowHeight: CGFloat { metrics.rowHeight }
+    static var topPadding: CGFloat { floor((rowHeight - lineHeight) / 2) }
+    static var bottomPadding: CGFloat { rowHeight - lineHeight - topPadding }
     /// The room above a top-level row that groups others, and above the row
     /// after its group, which sets the groups apart.
-    static let groupGap: CGFloat = 16
+    static var groupGap: CGFloat { metrics.groupGap }
     /// The outline stays this wide and centres itself in a wider window.
-    static let columnWidth: CGFloat = 640
+    static var columnWidth: CGFloat { metrics.columnWidth }
 
     /// How much a row stands out for the rows it groups, so depth reads at a glance.
     enum Emphasis {
@@ -43,9 +109,9 @@ enum RowStyle {
         }
     }
 
-    private static let parentFont = NSFont.systemFont(ofSize: 14, weight: .medium)
-    private static let headingFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
-    private static let plainHeadingFont = NSFont.systemFont(ofSize: 15)
+    private static var parentFont: NSFont { metrics.parentFont }
+    private static var headingFont: NSFont { metrics.headingFont }
+    private static var plainHeadingFont: NSFont { metrics.plainHeadingFont }
 
     // MARK: Colours
 
@@ -58,6 +124,10 @@ enum RowStyle {
     /// A disclosure arrow at rest. It reaches `glyph` with the pointer on its row.
     static let restingChevron = ink(light: 0.3, dark: 0.3)
     static let faintText = ink(light: 0.5, dark: 0.5)
+    /// A row a filter shows only because a row under it matched.
+    static let contextText = ink(light: 0.55, dark: 0.55)
+    /// The bullet of such a row.
+    static let contextGlyph = ink(light: 0.28, dark: 0.3)
     /// A task that is done.
     static let completedText = ink(light: 0.55, dark: 0.5)
     /// Bullets, empty checkboxes and disclosure arrows.
@@ -109,15 +179,26 @@ enum RowStyle {
         return style
     }
 
-    static func baseAttributes(isCompleted: Bool, emphasis: Emphasis = .none) -> [NSAttributedString.Key: Any] {
+    static func baseAttributes(
+        isCompleted: Bool,
+        emphasis: Emphasis = .none,
+        isDimmed: Bool = false
+    ) -> [NSAttributedString.Key: Any] {
         var attributes = lineAttributes(font: emphasis.font, lineHeight: lineHeight)
         attributes[.font] = emphasis.font
-        attributes[.foregroundColor] = isCompleted ? completedText : NSColor.labelColor
-        attributes[.strikethroughStyle] = isCompleted ? NSUnderlineStyle.single.rawValue : 0
+        attributes[.foregroundColor] = textColor(isCompleted: isCompleted, isDimmed: isDimmed)
+        // Settings can leave a finished task looking like any other row. Its tick says it is done.
+        let strikes = isCompleted && metrics.completed != .show
+        attributes[.strikethroughStyle] = strikes ? NSUnderlineStyle.single.rawValue : 0
         if emphasis == .heading {
             attributes[.kern] = -0.1
         }
         return attributes
+    }
+
+    /// `isDimmed` is for a row that is only there to show where a match is.
+    private static func textColor(isCompleted: Bool, isDimmed: Bool) -> NSColor {
+        isCompleted && metrics.completed != .show ? completedText : isDimmed ? contextText : .labelColor
     }
 
     static func noteAttributes(
@@ -139,15 +220,18 @@ enum RowStyle {
         to storage: NSTextStorage,
         isCompleted: Bool,
         emphasis: Emphasis = .none,
+        isDimmed: Bool = false,
         showsMarkers: Bool = false,
         highlights: [NSRange] = []
     ) {
         let whole = NSRange(location: 0, length: storage.length)
         storage.beginEditing()
-        storage.setAttributes(baseAttributes(isCompleted: isCompleted, emphasis: emphasis), range: whole)
+        storage.setAttributes(
+            baseAttributes(isCompleted: isCompleted, emphasis: emphasis, isDimmed: isDimmed), range: whole
+        )
         applyMarkdown(
             to: storage,
-            color: isCompleted ? completedText : .labelColor,
+            color: textColor(isCompleted: isCompleted, isDimmed: isDimmed),
             showsMarkers: showsMarkers,
             highlights: highlights
         )
@@ -212,9 +296,15 @@ enum RowStyle {
                 hideMarkers(of: span, in: storage)
             }
         }
+        let tags = spans.filter { $0.style == .tag }.map(\.range)
         for range in highlights where NSMaxRange(range) <= storage.length {
-            // Drawn by the view, which rounds it. A background attribute cannot be.
-            storage.addAttribute(searchMatch, value: true, range: range)
+            if tags.contains(where: { NSIntersectionRange($0, range).length == range.length }) {
+                // A tag has its colour already, and a fill behind it fights that.
+                addTrait(.boldFontMask, to: storage, in: range)
+            } else {
+                // Drawn by the view, which rounds it. A background attribute cannot be.
+                storage.addAttribute(searchMatch, value: true, range: range)
+            }
         }
     }
 

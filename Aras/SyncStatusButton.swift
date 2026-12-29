@@ -13,7 +13,7 @@ struct SyncStatusButton: View {
     }
 
     var body: some View {
-        let look = Look(sync.status)
+        let look = SyncLook(sync.status)
         Button {
             isOpen.toggle()
         } label: {
@@ -39,7 +39,7 @@ struct SyncStatusButton: View {
         }
     }
 
-    private func details(_ look: Look) -> some View {
+    private func details(_ look: SyncLook) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             // With nothing to do, the state and the last sync are one line beside the button.
             let isBrief = !look.needsAttention && look.detail == nil
@@ -107,7 +107,7 @@ struct SyncStatusButton: View {
 }
 
 /// How each status looks and reads.
-private struct Look {
+struct SyncLook {
     var title: String
     var detail: String?
     var symbol: String

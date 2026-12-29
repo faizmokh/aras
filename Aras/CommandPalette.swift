@@ -18,7 +18,7 @@ struct PaletteCommand {
         commands.append(
             PaletteCommand(
                 title: store.isShowingToday ? "Back to Outline" : "Go to Today",
-                symbol: "calendar",
+                symbol: TodaySymbol.name(),
                 shortcut: "⌘T"
             ) { $0.toggleToday() }
         )

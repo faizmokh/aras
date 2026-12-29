@@ -41,7 +41,14 @@ enum UndoGrouping {
 @Observable
 final class OutlineStore {
     private(set) var outline: Outline
-    var zoomRootID: UUID?
+    var zoomRootID: UUID? {
+        didSet {
+            // Remembered for a launch that opens where the last one left off.
+            if !CloudSetup.isTestRun {
+                UserDefaults.standard.set(zoomRootID?.uuidString, forKey: AppSettings.lastZoomKey)
+            }
+        }
+    }
 
     /// Whether the outline is filtered, and by what.
     private(set) var isSearching = false
@@ -203,6 +210,33 @@ final class OutlineStore {
         return formatter.string(from: .now)
     }
 
+    /// Starts where Settings says to. A first launch, or one that could not
+    /// read the outline, starts at the top.
+    func openLaunchPlace() {
+        guard !CloudSetup.isTestRun, firstFocus == nil else { return }
+        switch AppSettings.shared.launchPlace {
+        case .top:
+            break
+        case .lastPlace:
+            let last = UserDefaults.standard.string(forKey: AppSettings.lastZoomKey).flatMap(UUID.init)
+            if let last, outline[last] != nil {
+                zoomRootID = last
+            }
+        case .today:
+            isShowingToday = true
+        }
+    }
+
+    /// Puts the number of tasks due today or overdue on the Dock icon, if Settings asks for it.
+    func updateDockBadge() {
+        guard AppSettings.shared.showsDockBadge else {
+            NSApp?.dockTile.badgeLabel = nil
+            return
+        }
+        let count = outline.dueTasks().all.count
+        NSApp?.dockTile.badgeLabel = count == 0 ? nil : "\(count)"
+    }
+
     func dismissLoadProblem() {
         // While saving is blocked the warning is the only sign of it.
         guard !isSavingBlocked else { return }
@@ -355,6 +389,7 @@ final class OutlineStore {
     func dayChanged() {
         dayChanges += 1
         onDayChanged?()
+        updateDockBadge()
     }
 
     /// Leaves Today for the outline, zoomed into `root`.
@@ -686,7 +721,9 @@ final class OutlineStore {
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, let self, !self.isSavingBlocked else { return }
+            guard !Task.isCancelled, let self else { return }
+            self.updateDockBadge()
+            guard !self.isSavingBlocked else { return }
             // The outline is a value, so the copy handed over is the outline
             // as it is now, whatever is typed while it is written.
             let outline = self.outline
@@ -774,7 +811,8 @@ private final class OutlineFileWriter: @unchecked Sendable {
         )
         var backupFailure: (any Error)?
         do {
-            try backups.backUp(url, always: mustBackUp)
+            let days = UserDefaults.standard.object(forKey: AppSettings.backupRetentionKey) as? Int
+            try backups.backUp(url, always: mustBackUp, keepingDays: days ?? OutlineBackups.longestKept)
             mustBackUp = false
         } catch {
             backupFailure = error

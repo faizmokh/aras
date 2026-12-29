@@ -3,16 +3,15 @@ import OutlineCore
 import SwiftUI
 
 /// The whole note of the bullet the window is zoomed into, under its title.
-/// It grows with its text up to a share of the window, and scrolls from there
-/// on, so the rows below always keep some room.
+/// It is as tall as its text, and scrolls with the page.
 struct PageNote: NSViewRepresentable {
     let store: OutlineStore
     let id: UUID
     let note: String
     /// Whether the pointer is on the page's header, which is when an empty note offers itself.
     var isHeaderHovered = false
-
-    private static let largestShare: CGFloat = 0.45
+    /// Told when the caret comes into the note and when it leaves.
+    var onFocusChange: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> PageNoteController {
         PageNoteController(store: store)
@@ -25,25 +24,38 @@ struct PageNote: NSViewRepresentable {
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.show(note, of: id)
         context.coordinator.isHeaderHovered = isHeaderHovered
+        context.coordinator.onFocusChange = onFocusChange
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
         let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 570, height: 0)).width
         guard width > 0, width.isFinite else { return nil }
-        let window = nsView.window?.contentView?.bounds.height ?? 500
-        let height = context.coordinator.height(forWidth: width)
-        return CGSize(width: width, height: min(height, max(60, floor(window * Self.largestShare))))
+        return CGSize(width: width, height: context.coordinator.height(forWidth: width))
+    }
+}
+
+/// Holds the note without scrolling it: the wheel moves the page it is on.
+private final class PassiveScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
     }
 }
 
 @MainActor
 final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHandling {
-    let scrollView = NSScrollView()
+    let scrollView: NSScrollView = PassiveScrollView()
     let textView = RowTextView.makeNote(font: RowStyle.font, lineHeight: RowStyle.pageNoteLineHeight)
     private let store: OutlineStore
     private let placeholder = NSTextField(labelWithString: "Add a note")
     private var id: UUID?
-    private var isFocused = false
+    private var isFocused = false {
+        didSet {
+            if isFocused != oldValue {
+                onFocusChange(isFocused)
+            }
+        }
+    }
+    var onFocusChange: (Bool) -> Void = { _ in }
     var isHeaderHovered = false {
         didSet {
             if isHeaderHovered != oldValue {
@@ -90,8 +102,7 @@ final class PageNoteController: NSObject, NSTextViewDelegate, RowTextViewKeyHand
 
         scrollView.documentView = textView
         scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
+        scrollView.hasVerticalScroller = false
 
         store.focusPageNote = { [weak self] caret in
             // After undo the note is only up to date once SwiftUI has been by.
