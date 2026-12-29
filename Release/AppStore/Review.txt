@@ -1,0 +1,11 @@
+Aras is a Mac outliner. The Mac App Store edition is a one-time purchase. No sign-in, demo account, subscription or in-app purchase is required. The app works locally. Optional iCloud sync uses the Mac’s signed-in Apple Account.
+
+The first launch opens an editable guide. To reopen it, choose Help → Aras Guide.
+
+1. Type a project name in an empty row. Press Return, then Tab to nest a new row.
+2. Type [] followed by a space to create a task. Type a task name, then @today followed by a space.
+3. Press Command-T to see Today. Press Command-Return on the task to complete it. Press Command-T again to return to the outline.
+4. Click a bullet to focus on one branch. Use Command-K to find a row.
+5. Choose File → Export to save Markdown or OPML.
+
+Sync is optional under Aras → Sync with iCloud. For a local-only test, leave sync off.
