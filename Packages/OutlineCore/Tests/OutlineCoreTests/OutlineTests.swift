@@ -75,6 +75,40 @@ private func texts(_ outline: Outline, root: UUID? = nil) -> [String] {
         #expect(!result4)
     }
 
+    @Test func outdentKeepsEveryRowOnItsLine() {
+        var outline = Outline()
+        let a = outline.insert(text: "a")
+        outline.insert(text: "a1", parent: a)
+        let a2 = outline.insert(text: "a2", parent: a)
+        outline.insert(text: "a2x", parent: a2)
+        let a3 = outline.insert(text: "a3", parent: a)
+        outline.insert(text: "a3x", parent: a3)
+        outline.insert(text: "a4", parent: a)
+        outline.insert(text: "b")
+
+        let changed = outline.outdent(a2)
+        #expect(changed)
+        #expect(texts(outline) == ["0:a", "1:a1", "0:a2", "1:a2x", "1:a3", "2:a3x", "1:a4", "0:b"])
+    }
+
+    @Test func outdentExpandsACollapsedRowThatTakesInSiblings() {
+        var outline = Outline()
+        let a = outline.insert(text: "a")
+        let a1 = outline.insert(text: "a1", parent: a)
+        outline.insert(text: "a1x", parent: a1)
+        let a2 = outline.insert(text: "a2", parent: a)
+        outline.insert(text: "a2x", parent: a2)
+        outline.toggleCollapsed(a1)
+        outline.toggleCollapsed(a2)
+
+        // Nothing follows a2, so it has no reason to open.
+        outline.outdent(a2)
+        #expect(texts(outline) == ["0:a", "1:a1", "0:a2"])
+        outline.move(a2, toParent: a)
+        outline.outdent(a1)
+        #expect(texts(outline) == ["0:a", "0:a1", "1:a1x", "1:a2"])
+    }
+
     @Test func outdentStopsAtTheZoomRoot() {
         var outline = Outline()
         let a = outline.insert(text: "a")

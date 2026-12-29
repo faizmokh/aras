@@ -73,6 +73,20 @@ import Testing
         #expect(OutlineBackups.kept(Array(kept), now: now, calendar: calendar) == kept)
     }
 
+    @Test func keepsNoLongerThanAsked() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let dates = (0..<(500 * 24)).map { now - Double($0) * hour }
+        let kept = OutlineBackups.kept(dates, now: now, keepingDays: 90, calendar: calendar)
+        let ages = kept.map { now.timeIntervalSince($0) / (24 * hour) }
+        #expect(ages.allSatisfy { $0 <= 90 })
+        #expect(ages.contains { $0 > 80 })
+        // A month keeps the daily copies and none of the weekly ones.
+        let month = OutlineBackups.kept(dates, now: now, keepingDays: 30, calendar: calendar)
+        #expect(month.allSatisfy { now.timeIntervalSince($0) <= 30 * 24 * hour })
+        #expect(month.isSubset(of: kept))
+    }
+
     @Test func theNewestIsKeptHoweverOld() {
         let old = now - 900 * 24 * hour
         #expect(OutlineBackups.kept([old, old - hour], now: now) == [old])

@@ -4,7 +4,7 @@ import Foundation
 /// named for when the outline in it was saved.
 ///
 /// Every copy from the last day is kept, then the last of each day for a
-/// month, then the last of each week for a year.
+/// month, then the last of each week for a year, or for less if asked.
 public struct OutlineBackups: Sendable {
     public struct Backup: Identifiable, Hashable, Sendable {
         public let url: URL
@@ -16,6 +16,9 @@ public struct OutlineBackups: Sendable {
 
     /// While the outline is being edited, a copy is made this often.
     public static let interval: TimeInterval = 60 * 60
+
+    /// How many days a backup is kept at most, unless a shorter time is asked for.
+    public static let longestKept = 365
 
     public let folder: URL
 
@@ -33,9 +36,15 @@ public struct OutlineBackups: Sendable {
 
     /// Copies the outline file as it is on disk, before a save replaces it.
     /// Unless `always`, it does so only if the last backup is an interval old.
+    /// Backups older than `keepingDays` are removed as a new one is made.
     /// Returns whether it made a copy.
     @discardableResult
-    public func backUp(_ file: URL, always: Bool, now: Date = Date()) throws -> Bool {
+    public func backUp(
+        _ file: URL,
+        always: Bool,
+        keepingDays: Int = OutlineBackups.longestKept,
+        now: Date = Date()
+    ) throws -> Bool {
         let manager = FileManager.default
         guard manager.fileExists(atPath: file.path) else { return false }
         let attributes = try manager.attributesOfItem(atPath: file.path)
@@ -50,20 +59,25 @@ public struct OutlineBackups: Sendable {
             return false
         }
         try manager.copyItem(at: file, to: copy)
-        prune(now: now)
+        prune(now: now, keepingDays: keepingDays)
         return true
     }
 
-    private func prune(now: Date) {
+    private func prune(now: Date, keepingDays: Int) {
         let backups = list()
-        let kept = Self.kept(backups.map(\.date), now: now)
+        let kept = Self.kept(backups.map(\.date), now: now, keepingDays: keepingDays)
         for backup in backups where !kept.contains(backup.date) {
             try? FileManager.default.removeItem(at: backup.url)
         }
     }
 
     /// Which of the dates to keep. The newest always is.
-    static func kept(_ dates: [Date], now: Date, calendar: Calendar = .current) -> Set<Date> {
+    static func kept(
+        _ dates: [Date],
+        now: Date,
+        keepingDays: Int = OutlineBackups.longestKept,
+        calendar: Calendar = .current
+    ) -> Set<Date> {
         let day: TimeInterval = 24 * 60 * 60
         var kept: Set<Date> = []
         var periods: Set<Date> = []
@@ -73,7 +87,7 @@ public struct OutlineBackups: Sendable {
                 kept.insert(date)
                 continue
             }
-            guard age <= 365 * day else { continue }
+            guard age <= Double(min(max(keepingDays, 1), longestKept)) * day else { continue }
             let unit: Calendar.Component = age <= 30 * day ? .day : .weekOfYear
             // Newest first, so the first one met in a period is its last.
             if let period = calendar.dateInterval(of: unit, for: date)?.start, periods.insert(period).inserted {

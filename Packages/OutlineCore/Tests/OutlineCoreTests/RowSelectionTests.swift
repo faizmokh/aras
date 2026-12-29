@@ -69,6 +69,13 @@ private struct Fixture {
         #expect(f.shape == "a b .b1 .b2 ..b2x c d")
     }
 
+    @Test func outdentingSeveralRowsKeepsTheRowsBelowInPlace() {
+        var f = Fixture()
+        f.outline.insert(text: "b3", parent: f.b)
+        do { let changed = f.outline.outdent([f.b1, f.b2]); #expect(changed) }
+        #expect(f.shape == "a b b1 b2 .b2x .b3 c d")
+    }
+
     @Test func firstRowThatCannotIndentHoldsTheRest() {
         var f = Fixture()
         do { let changed = f.outline.indent([f.a, f.b]); #expect(!changed) }

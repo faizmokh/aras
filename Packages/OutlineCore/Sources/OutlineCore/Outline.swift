@@ -432,14 +432,27 @@ public struct Outline: Equatable, Sendable {
     }
 
     /// Makes the node the next sibling of its parent. It never leaves `root`.
+    /// The siblings below it become its last children, so that every row stays
+    /// on the line it was on instead of the node jumping past them.
     @discardableResult
     public mutating func outdent(_ id: UUID, root: UUID? = nil) -> Bool {
         guard let parentID = self[id]?.parentID, parentID != root, let parentSlot = slotOf[parentID] else {
             return false
         }
         let grandparent = records[parentSlot].parentID
-        guard let parentIndex = slots(under: grandparent).firstIndex(of: parentSlot) else { return false }
-        return move(id, toParent: grandparent, at: parentIndex + 1)
+        guard let slot = slotOf[id],
+              let parentIndex = slots(under: grandparent).firstIndex(of: parentSlot),
+              let index = below[parentSlot].firstIndex(of: slot) else { return false }
+        let following = below[parentSlot][(index + 1)...].map { ids[$0] }
+        guard move(id, toParent: grandparent, at: parentIndex + 1) else { return false }
+        for sibling in following {
+            move(sibling, toParent: id)
+        }
+        if !following.isEmpty {
+            // Rows that were showing must not vanish into a collapsed node.
+            records[slot].isCollapsed = false
+        }
+        return true
     }
 
     /// Turns a task back into a plain bullet and clears its completion.
